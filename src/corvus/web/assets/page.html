@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Corvus · 通用 AI 代码审计工作台</title>
+  <style>__GRAPH_STYLE__</style>
+</head>
+<body>
+  <!-- 顶部全局主导航：4 阶段全生命周期视图切换 -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg class="brand-mark" width="16" height="16" viewBox="0 0 26 26">
+          <path d="m13 1.5 10.5 6-10.5 6-10.5-6Zm-10.5 10.8 10.5 6 10.5-6v3.1l-10.5 6-10.5-6Zm0 5.9 10.5 6 10.5-6v2.1L13 26.2 2.5 20.3Z" fill="currentColor"/>
+        </svg>
+      </div>
+      <span class="brand-name">Corvus</span>
+      <span class="brand-tag mono">v0.6</span>
+    </div>
+    <span class="crumb-sep" aria-hidden="true"></span>
+    <nav id="view-nav" class="view-nav" role="tablist" aria-label="审计生命周期阶段">
+      <button type="button" class="view-tab" data-view="setup" role="tab" aria-selected="false">
+        <span class="tab-idx mono">01</span><span>准备与门禁</span>
+      </button>
+      <button type="button" class="view-tab" data-view="monitor" role="tab" aria-selected="false">
+        <span class="tab-idx mono">02</span><span>Agent 运行态</span>
+        <span id="nav-agent-dot" class="live-dot"></span>
+      </button>
+      <button type="button" class="view-tab active" data-view="graph" role="tab" aria-selected="true">
+        <span class="tab-idx mono">03</span><span>路径图与复核</span>
+        <span id="nav-pending-badge" class="nav-badge mono"></span>
+      </button>
+      <button type="button" class="view-tab" data-view="report" role="tab" aria-selected="false">
+        <span class="tab-idx mono">04</span><span>交付报告</span>
+      </button>
+    </nav>
+    <div class="topbar-end">
+      <span id="stage-badge" class="stage-badge"></span>
+      <span id="revision" class="mono revision" aria-label="裁决版本"></span>
+      <button type="button" id="theme" class="pill-button theme-btn" aria-label="切换深浅色"></button>
+    </div>
+  </header>
+
+  <!-- ==================== 视图 01：准备与人工确认门禁 ==================== -->
+  <main id="view-setup" class="view-panel setup-view" hidden aria-label="准备与人工门禁"></main>
+
+  <!-- ==================== 视图 02：多 Agent 黑板运行态监控 ==================== -->
+  <main id="view-monitor" class="view-panel monitor-view" hidden aria-label="多 Agent 运行态监控"></main>
+
+  <!-- ==================== 视图 03：代码路径图与交互式复核工作台 ==================== -->
+  <main id="view-graph" class="view-panel graph-view" aria-label="代码路径图与复核工作台">
+    <div class="subbar">
+      <div id="skill-tabs" class="skill-tabs" role="tablist" aria-label="切换审计技能 (SKILL.md)"></div>
+      <div class="subbar-end">
+        <button type="button" id="view-skill" class="pill-button skill-btn">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path d="M4 2h5.5L13 5.5V14H4V2z"/><path d="M9 2v4h4"/><path d="M6.5 9h4M6.5 11.5h3"/>
+          </svg>
+          <span>查看 / 编辑 SKILL.md</span>
+        </button>
+        <div id="metrics" class="stat-inline" aria-label="当前技能审计统计"></div>
+      </div>
+    </div>
+
+    <div class="workspace">
+      <nav class="pane list-pane" aria-label="假设、发现、摘要与约定">
+        <section class="group" data-group="cases">
+          <header class="group-head">
+            <h2>假设队列</h2>
+            <span id="case-count" class="mono count"></span>
+          </header>
+          <div id="filters" class="segmented" role="group" aria-label="按裁决筛选"></div>
+          <ul id="case-list" class="rows"></ul>
+        </section>
+        <section class="group" data-group="findings">
+          <header class="group-head">
+            <h2>正式发现（根因归并）</h2>
+            <span id="finding-count" class="mono count"></span>
+          </header>
+          <ul id="finding-list" class="rows"></ul>
+        </section>
+        <section class="group" data-group="summaries">
+          <header class="group-head">
+            <h2>共享方法摘要（Summarize）</h2>
+            <span id="summary-count" class="mono count"></span>
+          </header>
+          <ul id="summary-list" class="rows"></ul>
+        </section>
+        <section class="group" data-group="conventions">
+          <header class="group-head">
+            <h2>项目约定（Recon）</h2>
+            <span id="convention-count" class="mono count"></span>
+          </header>
+          <ul id="convention-list" class="rows"></ul>
+        </section>
+        <section class="group" data-group="excluded">
+          <header class="group-head">
+            <h2>预筛排除</h2>
+            <span id="excluded-count" class="mono count"></span>
+          </header>
+          <ul id="excluded-list" class="rows"></ul>
+        </section>
+      </nav>
+
+      <section class="pane graph-pane" aria-label="代码路径画布">
+        <div class="toolbar">
+          <button type="button" id="clear" class="text-button">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>
+            </svg>
+            <span>当前技能全图</span>
+          </button>
+          <span id="mode-indicator" class="mode-indicator mono"></span>
+          <span id="focus-label" class="focus-label"></span>
+          <a class="details-jump" href="#inspector-heading">看详情</a>
+          <div class="zoom" role="group" aria-label="画布缩放">
+            <button type="button" id="zoom-out" class="text-button square" aria-label="缩小">−</button>
+            <output id="zoom-label" class="mono zoom-label" aria-label="缩放比例">100%</output>
+            <button type="button" id="zoom-in" class="text-button square" aria-label="放大">+</button>
+            <button type="button" id="fit" class="text-button">适应画布</button>
+          </div>
+        </div>
+        <div id="canvas-wrap" class="canvas" tabindex="0" aria-label="代码路径画布，方向键平移，加减号缩放，Esc 取消选择">
+          <svg id="network" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="代码审计调用与污点路径"></svg>
+        </div>
+        <footer class="legend" aria-label="图例">
+          <span class="legend-group"><b>起点裁决</b>
+            <span class="legend-item"><i class="key confirmed"></i>已确认</span>
+            <span class="legend-item"><i class="key dismissed"></i>已排除</span>
+            <span class="legend-item"><i class="key inconclusive"></i>证据不足</span>
+            <span class="legend-item"><i class="key pending"></i>待复核 / 待重核</span>
+          </span>
+          <span class="legend-group"><b>控制 / 净化点</b>
+            <span class="legend-item"><i class="key confirmed"></i>缺失</span>
+            <span class="legend-item"><i class="key dismissed"></i>有效</span>
+            <span class="legend-item"><i class="key inconclusive"></i>缺材料</span>
+          </span>
+          <span class="legend-group"><b>多 Agent 与数据流</b>
+            <span class="legend-item"><i class="key-count mono">q1</i>证据胶囊</span>
+            <span class="legend-item"><i class="key-sum mono">◈ S-001</i>共享摘要</span>
+            <span class="legend-item"><i class="key-sibling"></i>同根因路径</span>
+            <span class="legend-item"><i class="key-dash"></i>快照外缺口</span>
+          </span>
+        </footer>
+      </section>
+
+      <aside class="pane inspector-pane" aria-labelledby="inspector-heading">
+        <header class="group-head inspector-head">
+          <h2 id="inspector-heading" tabindex="-1">复核检查器</h2>
+          <span id="inspector-sub" class="mono count"></span>
+        </header>
+        <div id="inspector" class="inspector" aria-live="polite"></div>
+      </aside>
+    </div>
+  </main>
+
+  <!-- ==================== 视图 04：实时交互式交付报告 ==================== -->
+  <main id="view-report" class="view-panel report-view" hidden aria-label="交付报告"></main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script id="batch-data" type="application/json">__GRAPH_DATA__</script>
+  <script>__GRAPH_SCRIPT__</script>
+</body>
+</html>

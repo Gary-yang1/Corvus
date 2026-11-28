@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.acme.tenant.mapper.OrderMapper">
+    <sql id="tenantFilter">
+        AND tenant_id = #{tenantId}
+    </sql>
+
+    <select id="selectByNo" resultType="string">
+        SELECT detail_json FROM orders
+        WHERE order_no = #{orderNo}
+    </select>
+
+    <select id="selectForTenant" resultType="string">
+        SELECT detail_json FROM orders
+        WHERE tenant_id = #{tenantId} AND order_no = #{orderNo}
+    </select>
+
+    <select id="selectWithFilter" resultType="string">
+        SELECT detail_json FROM orders
+        WHERE order_no = #{orderNo}
+        <include refid="tenantFilter"/>
+    </select>
+</mapper>

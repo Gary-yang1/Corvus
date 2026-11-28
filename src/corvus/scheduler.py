@@ -1,0 +1,1464 @@
+"""Multi-agent blackboard scheduler (docs/architecture.md §2-§4).
+
+Coordinates Recon, Summarize (optional T11 hook), Analyze, Followup, Challenge (optional T11 hook),
+and Ranker (optional T11 hook) over SQLite WAL + ThreadPoolExecutor with lease renewal, idempotent
+commits, evidence validation retries (up to 2 rounds), 80%/100% budget control, and crash recovery.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+import json
+from pathlib import Path
+import threading
+from typing import Any
+
+from .agents.base import AgentAdapter, AgentRequest, AgentResponse
+from .agents.prompts import build_analyze_prompt, build_recon_prompt, build_simple_prompt
+from .agents.schemas import AnalyzeOutput, EvidenceItem, FollowupOutput, ReconOutput, StepAnswer
+from .config import CorvusConfig
+from .explore_events import ExploreEventRecorder
+from .indexer.query import q_deps, q_entries, q_filters, q_sinks
+from .mcp_broker import ToolBroker
+from .models import (
+    AttemptRecord,
+    AuditUnit,
+    Convention,
+    EvidenceRecord,
+    GapRecord,
+    HypEvidenceLink,
+    HypothesisRecord,
+    HypStatus,
+    RunStatus,
+    SharedFact,
+    SkillSpec,
+    Stance,
+    StepAnswerRecord,
+    SummaryUse,
+    TargetSymbol,
+    TaskRecord,
+    TaskStatus,
+    TaskType,
+    UnitConclusion,
+    UnitStatus,
+)
+from .planner import PlanEstimate, build_plan
+from .scoring import compute_hypothesis_score, compute_path_key, compute_root_key
+from .store import BlackboardStore
+from .tools.protocol import RunContext
+from .validator import EvidenceInput, Rejection, VerifiedEvidence, derive_unit_status, verify_evidence
+
+_SCHEDULER_TABLES = (
+    """
+    CREATE TABLE IF NOT EXISTS scheduler_leases (
+        task_id TEXT PRIMARY KEY,
+        attempt_no INTEGER NOT NULL,
+        agent_role TEXT NOT NULL,
+        lease_until TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS scheduler_receipts (
+        idem_key TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        attempt_no INTEGER NOT NULL,
+        receipt TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS scheduler_priorities (
+        task_id TEXT PRIMARY KEY,
+        priority INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+)
+
+_CLOSING_TASK_TYPES = (TaskType.followup, TaskType.challenge, TaskType.verify)
+_ALL_TASK_TYPES = (
+    TaskType.recon,
+    TaskType.rank,
+    TaskType.summarize,
+    TaskType.followup,
+    TaskType.analyze,
+    TaskType.challenge,
+    TaskType.verify,
+)
+_CONFIDENCE_MAP = {"low": 0.3, "medium": 0.6, "high": 0.9}
+
+
+class GateBlockedError(RuntimeError):
+    """Raised when human confirmation gate blocks `run()` (unconfirmed conventions or budget)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing_conventions: list[str] | None = None,
+        budget_exceeded: bool = False,
+        plan: PlanEstimate | None = None,
+    ):
+        super().__init__(message)
+        self.missing_conventions = list(missing_conventions or [])
+        self.budget_exceeded = budget_exceeded
+        self.plan = plan
+
+
+class StaleAttemptError(RuntimeError):
+    """Raised when committing an attempt whose lease has expired or been superseded."""
+
+
+@dataclass
+class ScheduleSummary:
+    run_id: str
+    status: str
+    tasks_succeeded: int = 0
+    tasks_failed: int = 0
+    tasks_cancelled: int = 0
+    units_complete: int = 0
+    units_partial: int = 0
+    units_skipped_budget: int = 0
+    units_failed: int = 0
+    tokens_used: int = 0
+    budget_wind_down: bool = False
+    budget_exhausted: bool = False
+    recovered_tasks: list[str] = field(default_factory=list)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat()
+
+
+def _parse_iso(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    dt = datetime.fromisoformat(raw)
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _short_hash(*parts: str) -> str:
+    return sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _role_for_task(task_type: str) -> str:
+    return "ranker" if task_type == TaskType.rank else str(task_type)
+
+
+class BlackboardScheduler:
+    """Thread-pool blackboard scheduler with leases, retries, budget caps, and v1 hooks."""
+
+    def __init__(
+        self,
+        store: BlackboardStore,
+        run_dir: Path,
+        config: CorvusConfig,
+        skills: list[SkillSpec] | dict[str, SkillSpec],
+        adapters: dict[str, AgentAdapter],
+        broker: ToolBroker,
+        *,
+        run_id: str | None = None,
+        lease_ttl_s: float = 120.0,
+        renew_interval_s: float = 30.0,
+        summary_handler: Callable[..., Any] | None = None,
+        challenge_handler: Callable[..., Any] | None = None,
+        ranker_handler: Callable[..., Any] | None = None,
+        dispute_handler: Callable[..., Any] | None = None,
+    ):
+        self.store = store
+        self.db_path = store.db_path
+        self.run_dir = Path(run_dir)
+        self.src_root = broker.run.src_root
+        self.run_id = run_id or broker.run.run_id
+        self.config = config
+        self.skills: dict[str, SkillSpec] = (
+            dict(skills) if isinstance(skills, dict) else {s.id: s for s in skills}
+        )
+        self.adapters = dict(adapters)
+        self.broker = broker
+        self.lease_ttl_s = lease_ttl_s
+        self.renew_interval_s = renew_interval_s
+        self.summary_handler = summary_handler
+        self.challenge_handler = challenge_handler
+        self.ranker_handler = ranker_handler
+        self.dispute_handler = dispute_handler
+        self.events = ExploreEventRecorder(store, self.run_id)
+
+        # Retain broker adapter instances so worker threads can build thread-local ToolBrokers.
+        self._broker_adapters = list({id(a): a for a, _ in broker._operations.values()}.values())
+        self._prev_rejections: dict[str, str] = {}
+        self._rejection_lock = threading.Lock()
+
+        store.get_run(self.run_id)
+        with store.transaction() as conn:
+            for ddl in _SCHEDULER_TABLES:
+                conn.execute(ddl)
+
+    # ---------------------------------------------------------------- helpers
+
+    def _adapter_for(self, role: str) -> AgentAdapter:
+        for key in (role, "ranker" if role == "rank" else role, "rank" if role == "ranker" else role, "default"):
+            if key in self.adapters:
+                return self.adapters[key]
+        raise KeyError(f"no AgentAdapter registered for role '{role}'")
+
+    def _model_for(self, role: str) -> str:
+        cfg_key = "ranker" if role == "rank" else role
+        agent_cfg = self.config.agents.get(cfg_key)
+        return agent_cfg.model if agent_cfg else ""
+
+    def _timeout_for(self, role: str) -> int:
+        cfg_key = "ranker" if role == "rank" else role
+        agent_cfg = self.config.agents.get(cfg_key)
+        return agent_cfg.timeout_s if agent_cfg else 600
+
+    def _make_worker_broker(self, worker_store: BlackboardStore) -> ToolBroker:
+        ctx = RunContext(worker_store, self.run_id, self.src_root, self.run_dir)
+        allowed = set(self.broker.allowed_operations) if self.broker.allowed_operations is not None else None
+        return ToolBroker(
+            ctx,
+            adapters=self._broker_adapters,
+            allowed_operations=allowed,
+            max_calls=self.broker.max_calls,
+        )
+
+    def _in_scope_paths(self, conn_store: BlackboardStore) -> set[str] | None:
+        files = conn_store.list_files()
+        if not files:
+            return None
+        return {f.path for f in files if f.in_scope}
+
+    def _active_refs_for_skill(self, conn_store: BlackboardStore, skill: SkillSpec) -> list[str]:
+        refs: list[str] = []
+        for conv in conn_store.list_conventions():
+            if conv.status == "rejected":
+                continue
+            for rel in conv.active_refs:
+                if rel in skill.references and rel not in refs:
+                    refs.append(rel)
+        return refs
+
+    def _used_tokens(self, conn_store: BlackboardStore) -> int:
+        row = conn_store.conn.execute(
+            "SELECT COALESCE(SUM(COALESCE(tokens_in, 0) + COALESCE(tokens_out, 0)), 0) FROM attempts"
+        ).fetchone()
+        return int(row[0])
+
+    def _budget_max_tokens(self, conn_store: BlackboardStore) -> int:
+        run = conn_store.get_run(self.run_id)
+        return int(self.config.budget.get("max_tokens", run.budget.get("max_tokens", 0)) or 0)
+
+    def _set_task_priority(self, conn_store: BlackboardStore, task_id: str, priority: int) -> None:
+        with conn_store.transaction():
+            conn_store.conn.execute(
+                "INSERT INTO scheduler_priorities (task_id, priority) VALUES (?, ?) "
+                "ON CONFLICT (task_id) DO UPDATE SET priority = excluded.priority",
+                (task_id, int(priority)),
+            )
+
+    def _next_attempt_no(self, conn_store: BlackboardStore, task_id: str) -> tuple[int, int]:
+        """Return (next_db_attempt_no, logical_attempt_round)."""
+        attempts = conn_store.list_attempts(task_id)
+        next_db = (attempts[-1].no + 1) if attempts else 1
+        logical_round = sum(1 for a in attempts if a.status == "running") + 1
+        return next_db, logical_round
+
+    def _claim_next_task(
+        self,
+        conn_store: BlackboardStore,
+        allowed_types: tuple[TaskType, ...] = _ALL_TASK_TYPES,
+    ) -> tuple[TaskRecord, int, int, str] | None:
+        """Atomically claim the highest-priority pending task and open a leased `running` attempt."""
+        placeholders = ",".join("?" * len(allowed_types))
+        type_vals = [str(t) for t in allowed_types]
+        sql = f"""
+            SELECT t.id
+            FROM tasks t
+            LEFT JOIN scheduler_priorities p ON p.task_id = t.id
+            WHERE t.status = 'pending' AND t.type IN ({placeholders})
+            ORDER BY
+                CASE t.type
+                    WHEN 'recon' THEN 0
+                    WHEN 'rank' THEN 1
+                    WHEN 'summarize' THEN 2
+                    WHEN 'followup' THEN 3
+                    WHEN 'analyze' THEN 4
+                    WHEN 'challenge' THEN 5
+                    WHEN 'verify' THEN 6
+                    ELSE 9
+                END ASC,
+                COALESCE(p.priority, 0) DESC,
+                t.seq ASC
+            LIMIT 1
+        """
+        with conn_store.transaction(immediate=True) as conn:
+            row = conn.execute(sql, type_vals).fetchone()
+            if row is None:
+                return None
+            task_id = row["id"]
+            conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task_id,))
+            task = conn_store.get_task(task_id)
+            db_no, logical_no = self._next_attempt_no(conn_store, task_id)
+            role = _role_for_task(task.type)
+            model = self._model_for(role)
+            lease_until = _iso(_utc_now() + timedelta(seconds=self.lease_ttl_s))
+            conn_store.insert_attempt(AttemptRecord(
+                task_id=task_id,
+                no=db_no,
+                agent_role=role,
+                model=model,
+                lease_until=lease_until,
+                status="running",
+            ))
+            conn.execute(
+                "INSERT INTO scheduler_leases (task_id, attempt_no, agent_role, lease_until) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (task_id) DO UPDATE SET attempt_no=excluded.attempt_no, "
+                "agent_role=excluded.agent_role, lease_until=excluded.lease_until",
+                (task_id, db_no, role, lease_until),
+            )
+            if task.unit_id:
+                unit = conn_store.get_unit(task.unit_id)
+                if unit.status == UnitStatus.pending:
+                    conn_store.update_unit_state(unit.id, UnitStatus.in_progress)
+            return task, db_no, logical_no, lease_until
+
+    def _effective_lease_until(self, conn_store: BlackboardStore, task_id: str, latest: AttemptRecord | None) -> datetime | None:
+        row = conn_store.conn.execute(
+            "SELECT lease_until FROM scheduler_leases WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        lease_a = _parse_iso(row["lease_until"]) if row else None
+        lease_b = _parse_iso(latest.lease_until) if latest else None
+        if lease_a and lease_b:
+            return max(lease_a, lease_b)
+        return lease_a or lease_b
+
+    def _start_lease_heartbeat(
+        self,
+        task_id: str,
+        attempt_no: int,
+        token: str,
+    ) -> tuple[threading.Event, threading.Thread]:
+        stop = threading.Event()
+
+        def renew_loop() -> None:
+            while not stop.wait(self.renew_interval_s):
+                try:
+                    with BlackboardStore(self.db_path) as hb_store:
+                        new_lease = _iso(_utc_now() + timedelta(seconds=self.lease_ttl_s))
+                        with hb_store.transaction(immediate=True) as conn:
+                            row = conn.execute(
+                                "SELECT attempt_no FROM scheduler_leases WHERE task_id = ?",
+                                (task_id,),
+                            ).fetchone()
+                            if row is None or int(row["attempt_no"]) != attempt_no:
+                                return
+                            conn.execute(
+                                "UPDATE scheduler_leases SET lease_until = ? WHERE task_id = ?",
+                                (new_lease, task_id),
+                            )
+                        hb_broker = self._make_worker_broker(hb_store)
+                        hb_broker.renew_attempt_token(token, ttl_s=self.lease_ttl_s)
+                except Exception:
+                    return
+
+        thread = threading.Thread(target=renew_loop, name=f"lease-{task_id}#{attempt_no}", daemon=True)
+        thread.start()
+        return stop, thread
+
+    def check_idempotent_commit(
+        self,
+        conn_store: BlackboardStore,
+        task_id: str,
+        attempt_no: int,
+        output_payload: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> tuple[str, str | None]:
+        """Validate attempt ownership + lease and return `(idem_key, existing_receipt_or_None)`.
+
+        If the same `(task_id, attempt_no, sha256(output))` was already committed, returns the
+        previous receipt without mutating blackboard state. Raises `StaleAttemptError` if expired.
+        """
+        digest = sha256(_canonical_json(output_payload).encode("utf-8")).hexdigest()[:16]
+        idem_key = f"{task_id}#{attempt_no}:{digest}"
+        existing = conn_store.conn.execute(
+            "SELECT receipt FROM scheduler_receipts WHERE idem_key = ?",
+            (idem_key,),
+        ).fetchone()
+        if existing is not None:
+            return idem_key, str(existing["receipt"])
+
+        task = conn_store.get_task(task_id)
+        attempts = conn_store.list_attempts(task_id)
+        latest = attempts[-1] if attempts else None
+        if task.status != TaskStatus.running or latest is None or latest.no != attempt_no or latest.status != "running":
+            raise StaleAttemptError(f"attempt {task_id}#{attempt_no} is no longer the active running attempt")
+
+        lease = self._effective_lease_until(conn_store, task_id, latest)
+        current = now or _utc_now()
+        if lease is not None and lease <= current:
+            raise StaleAttemptError(f"attempt {task_id}#{attempt_no} lease expired at {lease.isoformat()}")
+
+        return idem_key, None
+
+    def _finish_attempt(
+        self,
+        conn_store: BlackboardStore,
+        task_id: str,
+        start_db_no: int,
+        role: str,
+        model: str,
+        status: str,
+        *,
+        idem_key: str = "",
+        receipt: str = "",
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        cost: float = 0.0,
+    ) -> None:
+        """Append terminal AttemptRecord (preserving append-only table) and clear active lease."""
+        with conn_store.transaction(immediate=True) as conn:
+            attempts = conn_store.list_attempts(task_id)
+            next_no = max(start_db_no + 1, (attempts[-1].no + 1) if attempts else start_db_no + 1)
+            conn_store.insert_attempt(AttemptRecord(
+                task_id=task_id,
+                no=next_no,
+                agent_role=role,
+                model=model,
+                status=status,
+                idem_key=idem_key,
+                receipt=receipt,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cost=cost,
+            ))
+            conn.execute("DELETE FROM scheduler_leases WHERE task_id = ?", (task_id,))
+            if idem_key and receipt:
+                conn.execute(
+                    "INSERT OR IGNORE INTO scheduler_receipts (idem_key, task_id, attempt_no, receipt, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (idem_key, task_id, start_db_no, receipt, _iso(_utc_now())),
+                )
+
+    # ---------------------------------------------------------------- recovery & gate
+
+    def recover_stale_attempts(self, *, now: datetime | None = None) -> list[str]:
+        """Mark expired `running` attempts as `abandoned` and re-queue tasks with retries left."""
+        current = now or _utc_now()
+        recovered: list[str] = []
+        running_tasks = self.store.list_tasks(status=TaskStatus.running)
+        for task in running_tasks:
+            attempts = self.store.list_attempts(task.id)
+            latest = attempts[-1] if attempts else None
+            lease = self._effective_lease_until(self.store, task.id, latest)
+            is_stale = latest is None or latest.status != "running" or lease is None or lease <= current
+            if not is_stale:
+                continue
+            with self.store.transaction(immediate=True) as conn:
+                next_no = (latest.no + 1) if latest else 1
+                role = latest.agent_role if latest else _role_for_task(task.type)
+                model = latest.model if latest else self._model_for(role)
+                self.store.insert_attempt(AttemptRecord(
+                    task_id=task.id,
+                    no=next_no,
+                    agent_role=role,
+                    model=model,
+                    status="abandoned",
+                    receipt="lease expired; recovered on restart",
+                ))
+                conn.execute("DELETE FROM scheduler_leases WHERE task_id = ?", (task.id,))
+                conn.execute(
+                    "DELETE FROM mcp_attempt_tokens WHERE run_id = ? AND task_id = ?",
+                    (self.run_id, task.id),
+                )
+                if task.attempts_left > 0:
+                    self.store.update_task_status(task.id, TaskStatus.pending, attempts_left=task.attempts_left - 1)
+                else:
+                    self.store.update_task_status(task.id, TaskStatus.failed, attempts_left=0)
+                    if task.unit_id and task.type == TaskType.analyze:
+                        self.store.update_unit_state(task.unit_id, UnitStatus.failed, reason="attempts exhausted on recovery")
+            recovered.append(task.id)
+        return recovered
+
+    def check_gate(self, *, accept_plan: bool = False) -> PlanEstimate:
+        """Enforce human confirmation gate (docs/architecture.md §3.1) before dispatching analysis."""
+        confirmed_keys = {c.key for c in self.store.list_conventions(status="confirmed")}
+        missing = sorted({
+            key
+            for skill in self.skills.values()
+            for key in skill.requires_conventions
+            if key not in confirmed_keys
+        })
+        plan = build_plan(self.store, self.run_id, self.config, list(self.skills.values()))
+
+        if missing:
+            self.store.update_run_status(self.run_id, RunStatus.recon_pending)
+            raise GateBlockedError(
+                f"run blocked at recon_pending: unconfirmed required conventions: {', '.join(missing)}. "
+                "Confirm them with `corvus conventions` before running.",
+                missing_conventions=missing,
+                budget_exceeded=plan.budget_exceeded,
+                plan=plan,
+            )
+
+        if plan.budget_exceeded and not accept_plan:
+            self.store.update_run_status(self.run_id, RunStatus.recon_pending)
+            raise GateBlockedError(
+                f"run blocked at recon_pending: {plan.budget_warning}. Re-run with accept_plan=True / --accept-plan.",
+                missing_conventions=[],
+                budget_exceeded=True,
+                plan=plan,
+            )
+
+        return plan
+
+    # ---------------------------------------------------------------- recon
+
+    def _build_recon_context(self) -> tuple[str, list[str], str]:
+        entries = q_entries(self.store)
+        sinks = q_sinks(self.store)
+        filters = q_filters(self.store)
+        overview = "\n".join([
+            f"entries: {len(entries)}",
+            f"sinks: {len(sinks)}",
+            f"filters/controls: {len(filters)}",
+            *[f"  filter: {f.protocol_or_category} {f.symbol_id}" for f in filters[:30]],
+            *[f"  entry: {e.protocol_or_category} {e.symbol_id}" for e in entries[:30]],
+        ])
+        deps = [d.signature for d in q_deps(self.store)]
+        files = [f.path for f in self.store.list_files()]
+        if not files and self.src_root.is_dir():
+            files = sorted(
+                p.relative_to(self.src_root).as_posix()
+                for p in self.src_root.rglob("*")
+                if p.is_file() and not p.is_symlink()
+            )
+        tree = "\n".join(files[:200])
+        return overview, deps, tree
+
+    def run_recon(self) -> ReconOutput:
+        """Execute the single Recon task, store proposed conventions + active refs, and set gate status."""
+        task_id = f"T-recon-{self.run_id}"
+        dedup_key = f"recon:{self.run_id}"
+        self.store.enqueue_task(TaskRecord(
+            id=task_id,
+            type=TaskType.recon,
+            dedup_key=dedup_key,
+            status=TaskStatus.pending,
+            attempts_left=2,
+        ))
+        claimed = self._claim_next_task(self.store, (TaskType.recon,))
+        if claimed is None:
+            raise RuntimeError("failed to claim recon task")
+        task, db_no, logical_no, _ = claimed
+        role = "recon"
+        model = self._model_for(role)
+        token = self.broker.issue_attempt_token(task.id, db_no, role, ttl_s=self.lease_ttl_s)
+        stop_hb, hb_thread = self._start_lease_heartbeat(task.id, db_no, token)
+        try:
+            overview, deps, tree = self._build_recon_context()
+            prompt = build_recon_prompt(list(self.skills.values()), overview, deps, tree)
+            req = AgentRequest(
+                role=role,
+                system=prompt.system,
+                user=prompt.user,
+                model=model,
+                timeout_s=self._timeout_for(role),
+                run_dir=self.run_dir,
+                attempt_token=token,
+                attempt_no=logical_no,
+                context={"run_id": self.run_id, "task_id": task.id, "skill_ids": list(self.skills)},
+            )
+            resp = self._adapter_for(role).run(req)
+            parsed = ReconOutput.model_validate(resp.parsed.model_dump(mode="json"))
+            idem_key, existing = self.check_idempotent_commit(
+                self.store, task.id, db_no, parsed.model_dump(mode="json"),
+            )
+            if existing is None:
+                in_scope = self._in_scope_paths(self.store)
+                ev_map: dict[str, str] = {}
+                for item in parsed.evidence:
+                    vr = verify_evidence(
+                        self.src_root, self.store, self.run_id,
+                        EvidenceInput(**item.model_dump(mode="json")),
+                        in_scope_paths=in_scope,
+                    )
+                    if isinstance(vr, VerifiedEvidence):
+                        ev_id = f"ev:recon:{item.key}"
+                        self.store.insert_evidence(vr.to_evidence_record(
+                            ev_id, producer="recon", attempt_ref=f"{task.id}#{db_no}",
+                        ))
+                        ev_map[item.key] = ev_id
+
+                # Collect validated active references per skill
+                valid_refs_by_skill: dict[str, list[str]] = {}
+                for sid, rels in parsed.active_references.items():
+                    spec = self.skills.get(sid)
+                    if spec is None:
+                        continue
+                    valid = [r for r in rels if r in spec.references]
+                    if valid:
+                        valid_refs_by_skill[sid] = valid
+
+                existing_convs = {c.key: c for c in self.store.list_conventions()}
+                attached_skills: set[str] = set()
+                for cand in parsed.conventions:
+                    prev = existing_convs.get(cand.key)
+                    if prev is not None and prev.status == "confirmed":
+                        continue
+                    # Attach active refs matching any skill that declares this convention key
+                    refs: list[str] = []
+                    for sid, spec in self.skills.items():
+                        if cand.key in spec.requires_conventions or cand.key in spec.optional_conventions:
+                            refs.extend(valid_refs_by_skill.get(sid, []))
+                            if sid in valid_refs_by_skill:
+                                attached_skills.add(sid)
+                    self.store.upsert_convention(Convention(
+                        key=cand.key,
+                        value=cand.value,
+                        source="recon",
+                        status="proposed",
+                        evidence_ids=[ev_map[k] for k in cand.evidence if k in ev_map],
+                        active_refs=list(dict.fromkeys(refs)),
+                    ))
+
+                # Persist active_references for skills that didn't receive a convention entry
+                for sid, refs in valid_refs_by_skill.items():
+                    if sid not in attached_skills:
+                        key = f"{sid}.active_refs"
+                        if key not in existing_convs or existing_convs[key].status != "confirmed":
+                            self.store.upsert_convention(Convention(
+                                key=key,
+                                value=", ".join(refs),
+                                source="recon",
+                                status="proposed",
+                                active_refs=refs,
+                            ))
+
+                if parsed.extra_targets:
+                    self.store.upsert_targets([
+                        TargetSymbol(
+                            id=f"{t.kind}:{t.symbol}@recon",
+                            symbol_id=t.symbol,
+                            target_kind=t.kind,
+                            protocol_or_category="recon",
+                            path_or_pattern=t.reason,
+                            source="recon",
+                        )
+                        for t in parsed.extra_targets
+                    ])
+
+                self.events.record_attempt_verified(
+                    stage="recon",
+                    agent_role="recon",
+                    task_id=task.id,
+                    attempt_no=logical_no,
+                    detail={"detail": f"recon proposed {len(parsed.conventions)} convention(s)"},
+                )
+            self._finish_attempt(
+                self.store, task.id, db_no, role, model, "succeeded",
+                idem_key=idem_key,
+                receipt=existing or f"recon:{len(parsed.conventions)}",
+                tokens_in=resp.tokens_in,
+                tokens_out=resp.tokens_out,
+                cost=resp.cost,
+            )
+            self.store.update_task_status(task.id, TaskStatus.succeeded)
+        except Exception as exc:
+            self._finish_attempt(self.store, task.id, db_no, role, model, "failed", receipt=str(exc))
+            self.store.update_task_status(task.id, TaskStatus.failed)
+            raise
+        finally:
+            stop_hb.set()
+            hb_thread.join(timeout=1.0)
+            self.broker.revoke_attempt_token(token)
+
+        # Decide recon_pending vs ready based on required conventions & budget
+        confirmed_keys = {c.key for c in self.store.list_conventions(status="confirmed")}
+        missing = [
+            k for s in self.skills.values() for k in s.requires_conventions if k not in confirmed_keys
+        ]
+        plan = build_plan(self.store, self.run_id, self.config, list(self.skills.values()))
+        next_status = RunStatus.recon_pending if (missing or plan.budget_exceeded) else RunStatus.ready
+        self.store.update_run_status(self.run_id, next_status)
+        return parsed
+
+    # ---------------------------------------------------------------- task execution
+
+    def _unit_edge_symbols(self, unit: AuditUnit, target: TargetSymbol | None) -> tuple[str | None, str | None]:
+        chain = unit.prefilter.get("chain")
+        if isinstance(chain, list) and len(chain) >= 2:
+            return str(chain[0]), str(chain[1])
+        src = str(unit.prefilter.get("entry_symbol") or (target.symbol_id if target else "") or "")
+        dst = str(unit.prefilter.get("sink_symbol") or "")
+        return (src or None), (dst or None)
+
+    def _verify_all_evidence(
+        self,
+        w_store: BlackboardStore,
+        unit: AuditUnit,
+        items: list[EvidenceItem],
+    ) -> tuple[list[tuple[EvidenceItem, VerifiedEvidence]], list[tuple[EvidenceItem, Rejection]]]:
+        in_scope = self._in_scope_paths(w_store)
+        verified: list[tuple[EvidenceItem, VerifiedEvidence]] = []
+        rejected: list[tuple[EvidenceItem, Rejection]] = []
+        for item in items:
+            res = verify_evidence(
+                self.src_root,
+                w_store,
+                self.run_id,
+                EvidenceInput(**item.model_dump(mode="json")),
+                unit_id=unit.id,
+                in_scope_paths=in_scope,
+            )
+            if isinstance(res, Rejection):
+                rejected.append((item, res))
+            else:
+                verified.append((item, res))
+        return verified, rejected
+
+    def _persist_steps_and_gaps(
+        self,
+        w_store: BlackboardStore,
+        unit: AuditUnit,
+        task: TaskRecord,
+        logical_no: int,
+        attempt_ref: str,
+        steps: dict[str, StepAnswer],
+        gaps: list[Any],
+        ev_map: dict[str, str],
+        src_sym: str | None,
+        dst_sym: str | None,
+    ) -> tuple[list[GapRecord], list[str]]:
+        gap_key_to_id: dict[str, str] = {}
+        inserted_gaps: list[GapRecord] = []
+        for idx, g in enumerate(gaps):
+            gid = f"G-{_short_hash(unit.id, task.id, str(g.key or g.step or idx), g.type, g.need)}"
+            rec = GapRecord(id=gid, unit_id=unit.id, step_id=g.step, type=g.type, need=g.need)
+            w_store.insert_gap(rec)
+            inserted_gaps.append(rec)
+            if g.key:
+                gap_key_to_id[g.key] = gid
+            self.events.record_gap_blocked(
+                gap_id=gid,
+                need=g.need,
+                stage=str(task.type),
+                agent_role=_role_for_task(task.type),
+                task_id=task.id,
+                attempt_no=logical_no,
+                skill_id=unit.skill_id,
+                src_symbol=src_sym,
+                dst_symbol=f"gap:{gid}",
+                store=w_store,
+            )
+
+        used_summaries: list[str] = []
+        for step_id, ans in steps.items():
+            ev_ids = [ev_map.get(k, k) for k in ans.evidence]
+            for tc_id in ans.searched:
+                if tc_id not in ev_ids:
+                    ev_ids.append(tc_id)
+            sf_ids = list(ans.shared_facts)
+            for conv_key in ans.conventions:
+                ref = conv_key if conv_key.startswith("convention:") else f"convention:{conv_key}"
+                if ref not in sf_ids:
+                    sf_ids.append(ref)
+            gap_id = gap_key_to_id.get(ans.gap) if ans.gap else None
+            w_store.upsert_step_answer(StepAnswerRecord(
+                unit_id=unit.id,
+                step_id=step_id,
+                answer=ans.answer,
+                evidence_ids=ev_ids,
+                summary_ids=list(ans.summaries),
+                shared_fact_ids=sf_ids,
+                gap_id=gap_id,
+                attempt_ref=attempt_ref,
+                revoked=False,
+            ))
+            for sid in ans.summaries:
+                w_store.add_summary_use(SummaryUse(summary_id=sid, unit_id=unit.id, step_id=step_id))
+                if sid not in used_summaries:
+                    used_summaries.append(sid)
+        return inserted_gaps, used_summaries
+
+    def _handle_rejection_or_error(
+        self,
+        w_store: BlackboardStore,
+        task: TaskRecord,
+        db_no: int,
+        logical_no: int,
+        role: str,
+        model: str,
+        reason: str,
+        *,
+        skill_id: str | None,
+        src_sym: str | None,
+        dst_sym: str | None,
+        resp: AgentResponse | None = None,
+        out_of_scope_rejections: list[tuple[EvidenceItem, Rejection]] = (),
+    ) -> None:
+        self.events.record_attempt_rejected(
+            stage=str(task.type),
+            agent_role=role,
+            reason=reason,
+            task_id=task.id,
+            attempt_no=logical_no,
+            skill_id=skill_id,
+            src_symbol=src_sym,
+            dst_symbol=dst_sym,
+            store=w_store,
+        )
+        self._finish_attempt(
+            w_store, task.id, db_no, role, model, "rejected",
+            receipt=reason[:500],
+            tokens_in=resp.tokens_in if resp else 0,
+            tokens_out=resp.tokens_out if resp else 0,
+            cost=resp.cost if resp else 0.0,
+        )
+        if task.attempts_left > 0:
+            with self._rejection_lock:
+                self._prev_rejections[task.id] = reason
+            w_store.update_task_status(task.id, TaskStatus.pending, attempts_left=task.attempts_left - 1)
+        else:
+            # Retries exhausted: record any out_of_scope gaps and mark terminal failure
+            if task.unit_id:
+                for item, rej in out_of_scope_rejections:
+                    if rej.needs_gap:
+                        gid = f"G-{_short_hash(task.unit_id, task.id, item.key, rej.code)}"
+                        w_store.insert_gap(GapRecord(
+                            id=gid,
+                            unit_id=task.unit_id,
+                            type=rej.gap_type or "out_of_scope",
+                            need=rej.reason,
+                        ))
+                        self.events.record_gap_blocked(
+                            gap_id=gid, need=rej.reason, stage=str(task.type), agent_role=role,
+                            task_id=task.id, attempt_no=logical_no, skill_id=skill_id,
+                            src_symbol=src_sym, dst_symbol=f"gap:{gid}", store=w_store,
+                        )
+            w_store.update_task_status(task.id, TaskStatus.failed, attempts_left=0)
+            if task.unit_id and task.type == TaskType.analyze:
+                w_store.update_unit_state(task.unit_id, UnitStatus.failed, reason=f"retries exhausted: {reason}")
+            elif task.unit_id and task.type == TaskType.followup:
+                self._maybe_finalize_unit(w_store, task.unit_id)
+
+    def _maybe_finalize_unit(self, w_store: BlackboardStore, unit_id: str) -> None:
+        """Derive unit status once no analyze/followup tasks remain active for `unit_id`."""
+        unit = w_store.get_unit(unit_id)
+        if unit.status in (UnitStatus.not_applicable, UnitStatus.inherited, UnitStatus.skipped_budget, UnitStatus.failed):
+            return
+        open_unit_tasks = [
+            t for t in w_store.list_tasks()
+            if t.unit_id == unit_id
+            and t.type in (TaskType.analyze, TaskType.followup)
+            and t.status in (TaskStatus.pending, TaskStatus.running)
+        ]
+        if open_unit_tasks:
+            return
+        skill = self.skills[unit.skill_id]
+        result = derive_unit_status(w_store, self.run_id, unit_id, skill, persist=True)
+        if result.conclusion == UnitConclusion.verified_safe:
+            targets = {t.id: t for t in w_store.list_targets()}
+            src_sym, dst_sym = self._unit_edge_symbols(unit, targets.get(unit.target_id))
+            self.events.record_pruned(
+                stage="analyze",
+                agent_role="analyze",
+                reason="verified_safe",
+                skill_id=unit.skill_id,
+                src_symbol=src_sym,
+                dst_symbol=dst_sym,
+                badge="✓ 已证实安全",
+                detail={"unit_id": unit.id, "conclusion": "verified_safe"},
+                store=w_store,
+            )
+
+    def _execute_analyze(
+        self,
+        w_store: BlackboardStore,
+        w_broker: ToolBroker,
+        task: TaskRecord,
+        db_no: int,
+        logical_no: int,
+        token: str,
+    ) -> None:
+        assert task.unit_id is not None
+        unit = w_store.get_unit(task.unit_id)
+        skill = self.skills[unit.skill_id]
+        targets = {t.id: t for t in w_store.list_targets()}
+        target = targets.get(unit.target_id)
+        src_sym, dst_sym = self._unit_edge_symbols(unit, target)
+        role = "analyze"
+        model = self._model_for(role)
+
+        self.events.record_attempt_start(
+            stage="analyze",
+            agent_role=role,
+            task_id=task.id,
+            attempt_no=logical_no,
+            skill_id=skill.id,
+            src_symbol=src_sym,
+            dst_symbol=dst_sym,
+            store=w_store,
+        )
+
+        with self._rejection_lock:
+            prev_rej = self._prev_rejections.get(task.id)
+
+        conventions = w_store.list_conventions()
+        path_summaries = w_store.list_summaries(skill_id=skill.id, status="valid")
+        shared_facts = [f for f in w_store.list_shared_facts(skill_id=skill.id) if f.status == "valid"]
+        active_refs = self._active_refs_for_skill(w_store, skill)
+        prompt = build_analyze_prompt(
+            skill, active_refs, unit, conventions, path_summaries, shared_facts,
+            prev_rejection=prev_rej, target=target,
+        )
+        req = AgentRequest(
+            role=role,
+            system=prompt.system,
+            user=prompt.user,
+            model=model,
+            timeout_s=self._timeout_for(role),
+            run_dir=self.run_dir,
+            attempt_token=token,
+            attempt_no=logical_no,
+            context={
+                "run_id": self.run_id,
+                "task_id": task.id,
+                "unit_id": unit.id,
+                "skill_id": skill.id,
+                "target_symbol": target.symbol_id if target else unit.target_id,
+                "step_ids": [s.id for s in skill.required_steps],
+                "prev_rejection": prev_rej,
+            },
+        )
+
+        try:
+            resp = self._adapter_for(role).run(req)
+            out = AnalyzeOutput.model_validate(resp.parsed.model_dump(mode="json"))
+        except Exception as exc:
+            self._handle_rejection_or_error(
+                w_store, task, db_no, logical_no, role, model, f"agent/schema error: {exc}",
+                skill_id=skill.id, src_sym=src_sym, dst_sym=dst_sym,
+            )
+            return
+
+        verified_items, rejected_items = self._verify_all_evidence(w_store, unit, out.evidence)
+        if rejected_items:
+            reason = "; ".join(f"[{item.key}] {rej.code}: {rej.reason}" for item, rej in rejected_items)
+            self._handle_rejection_or_error(
+                w_store, task, db_no, logical_no, role, model, reason,
+                skill_id=skill.id, src_sym=src_sym, dst_sym=dst_sym, resp=resp,
+                out_of_scope_rejections=rejected_items,
+            )
+            return
+
+        idem_key, existing_receipt = self.check_idempotent_commit(
+            w_store, task.id, db_no, out.model_dump(mode="json"),
+        )
+        attempt_ref = f"{task.id}#{db_no}"
+
+        if existing_receipt is None:
+            ev_map: dict[str, str] = {}
+            ev_records: dict[str, EvidenceRecord] = {}
+            any_relocated = False
+            for item, vr in verified_items:
+                ev_id = f"ev:{unit.id}:{_short_hash(task.id, str(db_no), item.key)}"
+                rec = vr.to_evidence_record(ev_id, producer=role, attempt_ref=attempt_ref)
+                w_store.insert_evidence(rec)
+                ev_map[item.key] = ev_id
+                ev_records[ev_id] = rec
+                any_relocated = any_relocated or vr.relocated
+
+            # Persist shared facts discovered during analysis
+            for idx, sf in enumerate(out.shared_facts):
+                sf_id = f"SF-{_short_hash(unit.id, task.id, str(idx), sf.scope, sf.kind)}"
+                w_store.insert_shared_fact(SharedFact(
+                    id=sf_id,
+                    scope_symbol_or_path=sf.scope,
+                    skill_id=skill.id,
+                    kind=sf.kind,
+                    fact=sf.fact,
+                    evidence_ids=[ev_map[k] for k in sf.evidence if k in ev_map],
+                    producer_attempt=attempt_ref,
+                    status="valid",
+                ))
+
+            inserted_gaps, used_summaries = self._persist_steps_and_gaps(
+                w_store, unit, task, logical_no, attempt_ref,
+                out.steps, out.gaps, ev_map, src_sym, dst_sym,
+            )
+
+            for sid in used_summaries:
+                self.events.record_attempt_verified(
+                    stage="analyze",
+                    agent_role=role,
+                    task_id=task.id,
+                    attempt_no=logical_no,
+                    skill_id=skill.id,
+                    src_symbol=src_sym,
+                    dst_symbol=dst_sym,
+                    summary_id=sid,
+                    store=w_store,
+                )
+
+            # Dispatch summary disputes to optional T11 handler
+            if self.dispute_handler and out.summary_disputes:
+                for dispute in out.summary_disputes:
+                    self.dispute_handler(w_store, self.run_id, unit, dispute, ev_map)
+
+            # Enqueue deduplicated followups bounded by skill.max_followup_depth
+            next_depth = task.depth + 1
+            if next_depth <= skill.max_followup_depth:
+                for fq in out.followups:
+                    dedup_key = f"followup:{unit.id}:{fq.type}:{fq.target_symbol}"
+                    fid = f"T-fu-{_short_hash(dedup_key)}"
+                    w_store.enqueue_task(TaskRecord(
+                        id=fid,
+                        type=TaskType.followup,
+                        unit_id=unit.id,
+                        symbol_id=fq.target_symbol,
+                        parent_id=task.id,
+                        depth=next_depth,
+                        question=fq.question,
+                        dedup_key=dedup_key,
+                        status=TaskStatus.pending,
+                        attempts_left=2,
+                    ))
+
+            # Persist hypotheses with deterministic path_key, root_key, and score
+            target_symbol = target.symbol_id if target else unit.target_id
+            has_unit_gap = bool(inserted_gaps or w_store.list_gaps(unit_id=unit.id))
+            summaries_by_id = {s.id: s for s in w_store.list_summaries()}
+
+            for hyp_out in out.hypotheses:
+                path_key = compute_path_key(skill.id, target_symbol, hyp_out.chain, hyp_out.sink)
+                root_key = compute_root_key(skill.id, hyp_out.sink, hyp_out.missing_control)
+                hyp_id = f"H-{_short_hash(unit.id, path_key, root_key)}"
+
+                linked_ids: list[tuple[str, Stance]] = []
+                linked_evs: list[EvidenceRecord] = []
+                for ref_key, stance in hyp_out.stances.items():
+                    if ref_key in ev_map:
+                        eid = ev_map[ref_key]
+                        linked_ids.append((eid, Stance(stance)))
+                        linked_evs.append(ev_records[eid])
+                    elif ref_key in summaries_by_id:
+                        w_store.add_summary_use(SummaryUse(summary_id=ref_key, unit_id=unit.id, hyp_id=hyp_id))
+                        for eid in summaries_by_id[ref_key].evidence_ids:
+                            found = w_store.list_evidence([eid])
+                            if found:
+                                linked_ids.append((eid, Stance(stance)))
+                                linked_evs.append(found[0])
+                if not linked_evs:
+                    linked_evs = list(ev_records.values())
+
+                initial_status = HypStatus.pending_challenge if self.challenge_handler else HypStatus.pending_review
+                hyp_rec = HypothesisRecord(
+                    id=hyp_id,
+                    unit_id=unit.id,
+                    path_key=path_key,
+                    root_key=root_key,
+                    claim=hyp_out.claim,
+                    missing_control=hyp_out.missing_control,
+                    agent_confidence=_CONFIDENCE_MAP.get(hyp_out.confidence, 0.6),
+                    score=0.0,
+                    status=initial_status,
+                )
+                hyp_rec.score = compute_hypothesis_score(hyp_rec, linked_evs, has_gap=has_unit_gap)
+                w_store.upsert_hypothesis(hyp_rec)
+                seen_links: set[str] = set()
+                for eid, stance in linked_ids:
+                    if eid not in seen_links:
+                        seen_links.add(eid)
+                        w_store.link_hyp_evidence(HypEvidenceLink(hyp_id=hyp_id, evidence_id=eid, stance=stance))
+
+                if self.challenge_handler:
+                    ch_dedup = f"challenge:hypothesis:{hyp_id}"
+                    w_store.enqueue_task(TaskRecord(
+                        id=f"T-ch-{_short_hash(ch_dedup)}",
+                        type=TaskType.challenge,
+                        unit_id=unit.id,
+                        symbol_id=hyp_id,
+                        parent_id=task.id,
+                        depth=0,
+                        question=hyp_out.claim,
+                        dedup_key=ch_dedup,
+                        status=TaskStatus.pending,
+                        attempts_left=1,
+                    ))
+
+                self.events.record_vuln_locked(
+                    hyp_id=hyp_id,
+                    stage="analyze",
+                    agent_role=role,
+                    task_id=task.id,
+                    attempt_no=logical_no,
+                    skill_id=skill.id,
+                    src_symbol=src_sym,
+                    dst_symbol=hyp_out.sink or dst_sym,
+                    store=w_store,
+                )
+
+            self.events.record_attempt_verified(
+                stage="analyze",
+                agent_role=role,
+                task_id=task.id,
+                attempt_no=logical_no,
+                skill_id=skill.id,
+                src_symbol=src_sym,
+                dst_symbol=dst_sym,
+                retried=logical_no > 1,
+                relocated=any_relocated,
+                store=w_store,
+            )
+
+        with self._rejection_lock:
+            self._prev_rejections.pop(task.id, None)
+
+        self._finish_attempt(
+            w_store, task.id, db_no, role, model, "succeeded",
+            idem_key=idem_key,
+            receipt=existing_receipt or f"analyze:{unit.id}:{out.conclusion}",
+            tokens_in=resp.tokens_in,
+            tokens_out=resp.tokens_out,
+            cost=resp.cost,
+        )
+        w_store.update_task_status(task.id, TaskStatus.succeeded)
+        self._maybe_finalize_unit(w_store, unit.id)
+
+    def _execute_followup(
+        self,
+        w_store: BlackboardStore,
+        w_broker: ToolBroker,
+        task: TaskRecord,
+        db_no: int,
+        logical_no: int,
+        token: str,
+    ) -> None:
+        assert task.unit_id is not None
+        unit = w_store.get_unit(task.unit_id)
+        skill = self.skills[unit.skill_id]
+        targets = {t.id: t for t in w_store.list_targets()}
+        target = targets.get(unit.target_id)
+        src_sym = str(unit.prefilter.get("entry_symbol") or (target.symbol_id if target else "") or "") or None
+        dst_sym = task.symbol_id or None
+        role = "followup"
+        model = self._model_for(role)
+
+        self.events.record_attempt_start(
+            stage="followup",
+            agent_role=role,
+            task_id=task.id,
+            attempt_no=logical_no,
+            skill_id=skill.id,
+            src_symbol=src_sym,
+            dst_symbol=dst_sym,
+            store=w_store,
+        )
+
+        with self._rejection_lock:
+            prev_rej = self._prev_rejections.get(task.id)
+
+        body = "\n".join(filter(None, [
+            f"unit_id: {unit.id}",
+            f"target_symbol: {task.symbol_id or ''}",
+            f"depth: {task.depth}/{skill.max_followup_depth}",
+            f"question: {task.question}",
+            f"previous_rejection: {prev_rej}" if prev_rej else "",
+        ]))
+        prompt = build_simple_prompt("followup", skill, body)
+        req = AgentRequest(
+            role=role,
+            system=prompt.system,
+            user=prompt.user,
+            model=model,
+            timeout_s=self._timeout_for(role),
+            run_dir=self.run_dir,
+            attempt_token=token,
+            attempt_no=logical_no,
+            context={
+                "run_id": self.run_id,
+                "task_id": task.id,
+                "unit_id": unit.id,
+                "skill_id": skill.id,
+                "symbol_id": task.symbol_id,
+                "depth": task.depth,
+                "question": task.question,
+                "step_ids": [s.id for s in skill.required_steps],
+                "prev_rejection": prev_rej,
+            },
+        )
+
+        try:
+            resp = self._adapter_for(role).run(req)
+            out = FollowupOutput.model_validate(resp.parsed.model_dump(mode="json"))
+        except Exception as exc:
+            self._handle_rejection_or_error(
+                w_store, task, db_no, logical_no, role, model, f"agent/schema error: {exc}",
+                skill_id=skill.id, src_sym=src_sym, dst_sym=dst_sym,
+            )
+            return
+
+        verified_items, rejected_items = self._verify_all_evidence(w_store, unit, out.evidence)
+        if rejected_items:
+            reason = "; ".join(f"[{item.key}] {rej.code}: {rej.reason}" for item, rej in rejected_items)
+            self._handle_rejection_or_error(
+                w_store, task, db_no, logical_no, role, model, reason,
+                skill_id=skill.id, src_sym=src_sym, dst_sym=dst_sym, resp=resp,
+                out_of_scope_rejections=rejected_items,
+            )
+            return
+
+        idem_key, existing_receipt = self.check_idempotent_commit(
+            w_store, task.id, db_no, out.model_dump(mode="json"),
+        )
+        attempt_ref = f"{task.id}#{db_no}"
+
+        if existing_receipt is None:
+            ev_map: dict[str, str] = {}
+            any_relocated = False
+            for item, vr in verified_items:
+                ev_id = f"ev:{unit.id}:{_short_hash(task.id, str(db_no), item.key)}"
+                w_store.insert_evidence(vr.to_evidence_record(ev_id, producer=role, attempt_ref=attempt_ref))
+                ev_map[item.key] = ev_id
+                any_relocated = any_relocated or vr.relocated
+
+            self._persist_steps_and_gaps(
+                w_store, unit, task, logical_no, attempt_ref,
+                out.steps, out.gaps, ev_map, src_sym, dst_sym,
+            )
+            self.events.record_attempt_verified(
+                stage="followup",
+                agent_role=role,
+                task_id=task.id,
+                attempt_no=logical_no,
+                skill_id=skill.id,
+                src_symbol=src_sym,
+                dst_symbol=dst_sym,
+                retried=logical_no > 1,
+                relocated=any_relocated,
+                store=w_store,
+            )
+
+        with self._rejection_lock:
+            self._prev_rejections.pop(task.id, None)
+
+        self._finish_attempt(
+            w_store, task.id, db_no, role, model, "succeeded",
+            idem_key=idem_key,
+            receipt=existing_receipt or f"followup:{unit.id}:{len(out.steps)}",
+            tokens_in=resp.tokens_in,
+            tokens_out=resp.tokens_out,
+            cost=resp.cost,
+        )
+        w_store.update_task_status(task.id, TaskStatus.succeeded)
+        self._maybe_finalize_unit(w_store, unit.id)
+
+    def _execute_hook_task(
+        self,
+        w_store: BlackboardStore,
+        w_broker: ToolBroker,
+        task: TaskRecord,
+        db_no: int,
+        logical_no: int,
+        token: str,
+        handler: Callable[..., Any] | None,
+    ) -> None:
+        role = _role_for_task(task.type)
+        model = self._model_for(role)
+        if handler is None:
+            self._finish_attempt(w_store, task.id, db_no, role, model, "succeeded", receipt="no-op (hook unset)")
+            w_store.update_task_status(task.id, TaskStatus.succeeded)
+            return
+        try:
+            res = handler(
+                store=w_store,
+                run_id=self.run_id,
+                task=task,
+                attempt_no=db_no,
+                logical_attempt_no=logical_no,
+                attempt_token=token,
+                broker=w_broker,
+                adapter=self._adapter_for(role),
+                skills=self.skills,
+                events=self.events,
+            )
+            tokens_in = int(getattr(res, "tokens_in", 0) or (res.get("tokens_in", 0) if isinstance(res, dict) else 0))
+            tokens_out = int(getattr(res, "tokens_out", 0) or (res.get("tokens_out", 0) if isinstance(res, dict) else 0))
+            cost = float(getattr(res, "cost", 0.0) or (res.get("cost", 0.0) if isinstance(res, dict) else 0.0))
+            self._finish_attempt(
+                w_store, task.id, db_no, role, model, "succeeded",
+                receipt=f"{task.type}:ok", tokens_in=tokens_in, tokens_out=tokens_out, cost=cost,
+            )
+            w_store.update_task_status(task.id, TaskStatus.succeeded)
+        except Exception as exc:
+            self._handle_rejection_or_error(
+                w_store, task, db_no, logical_no, role, model, f"{task.type} error: {exc}",
+                skill_id=None, src_sym=task.symbol_id, dst_sym=None,
+            )
+
+    def _run_claimed_task(self, task: TaskRecord, db_no: int, logical_no: int) -> None:
+        role = _role_for_task(task.type)
+        with BlackboardStore(self.db_path) as w_store:
+            w_broker = self._make_worker_broker(w_store)
+            token = w_broker.issue_attempt_token(task.id, db_no, role, ttl_s=self.lease_ttl_s)
+            stop_hb, hb_thread = self._start_lease_heartbeat(task.id, db_no, token)
+            try:
+                if task.type == TaskType.analyze:
+                    self._execute_analyze(w_store, w_broker, task, db_no, logical_no, token)
+                elif task.type == TaskType.followup:
+                    self._execute_followup(w_store, w_broker, task, db_no, logical_no, token)
+                elif task.type == TaskType.summarize:
+                    self._execute_hook_task(w_store, w_broker, task, db_no, logical_no, token, self.summary_handler)
+                elif task.type == TaskType.challenge:
+                    self._execute_hook_task(w_store, w_broker, task, db_no, logical_no, token, self.challenge_handler)
+                elif task.type == TaskType.rank:
+                    self._execute_hook_task(w_store, w_broker, task, db_no, logical_no, token, self.ranker_handler)
+                else:
+                    self._finish_attempt(w_store, task.id, db_no, role, self._model_for(role), "succeeded", receipt="skipped")
+                    w_store.update_task_status(task.id, TaskStatus.succeeded)
+            finally:
+                stop_hb.set()
+                hb_thread.join(timeout=1.0)
+                w_broker.revoke_attempt_token(token)
+
+    # ---------------------------------------------------------------- main run loop
+
+    def _enqueue_unit_analyze_tasks(self) -> None:
+        for unit in self.store.list_units():
+            if not unit.applicable or unit.status != UnitStatus.pending:
+                continue
+            if unit.skill_id not in self.skills:
+                continue
+            dedup_key = f"analyze:{unit.id}"
+            tid = f"T-an-{_short_hash(dedup_key)}"
+            inserted = self.store.enqueue_task(TaskRecord(
+                id=tid,
+                type=TaskType.analyze,
+                unit_id=unit.id,
+                dedup_key=dedup_key,
+                status=TaskStatus.pending,
+                attempts_left=2,
+            ))
+            if inserted:
+                prio = int(unit.prefilter.get("priority", 1))
+                self._set_task_priority(self.store, tid, prio)
+
+    def _cancel_remaining_for_budget(self, reason: str) -> None:
+        for task in self.store.list_tasks(status=TaskStatus.pending):
+            self.store.update_task_status(task.id, TaskStatus.cancelled)
+        for unit in self.store.list_units():
+            if unit.applicable and unit.status == UnitStatus.pending:
+                self.store.update_unit_state(unit.id, UnitStatus.skipped_budget, reason=reason)
+
+    def run(self, *, accept_plan: bool = False) -> ScheduleSummary:
+        """Run the full multi-agent scheduling loop until all tasks reach terminal state."""
+        recovered = self.recover_stale_attempts()
+        self.check_gate(accept_plan=accept_plan)
+        self.store.update_run_status(self.run_id, RunStatus.running)
+
+        # Optional pre-run ranker hook (T11): sets priority scores without excluding any unit
+        if self.ranker_handler is not None:
+            applicable_pending = [
+                u for u in self.store.list_units()
+                if u.applicable and u.status == UnitStatus.pending and u.skill_id in self.skills
+            ]
+            scores = self.ranker_handler(
+                store=self.store, run_id=self.run_id, units=applicable_pending,
+                adapter=self._adapter_for("ranker"),
+            ) or {}
+            self._enqueue_unit_analyze_tasks()
+            for task in self.store.list_tasks(status=TaskStatus.pending, type=TaskType.analyze):
+                if task.unit_id in scores:
+                    self._set_task_priority(self.store, task.id, int(scores[task.unit_id]))
+        else:
+            self._enqueue_unit_analyze_tasks()
+
+        max_workers = max(1, int(self.config.concurrency.get("agents", 2)))
+        max_tokens = self._budget_max_tokens(self.store)
+        budget_wind_down = False
+        budget_exhausted = False
+
+        in_flight: set[Future[None]] = set()
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            while True:
+                # Reap any completed futures first
+                done = {f for f in in_flight if f.done()}
+                for f in done:
+                    in_flight.remove(f)
+                    f.result()
+
+                used = self._used_tokens(self.store)
+                ratio = (used / max_tokens) if max_tokens > 0 else 0.0
+                if max_tokens > 0 and ratio >= 1.0:
+                    budget_exhausted = True
+                    self._cancel_remaining_for_budget(
+                        f"budget 100% exhausted ({used:,}/{max_tokens:,} tokens)"
+                    )
+                    if not in_flight:
+                        break
+                    wait(in_flight, return_when=FIRST_COMPLETED)
+                    continue
+
+                if max_tokens > 0 and ratio >= 0.8:
+                    budget_wind_down = True
+                    allowed = _CLOSING_TASK_TYPES
+                else:
+                    allowed = _ALL_TASK_TYPES
+
+                dispatched = False
+                while len(in_flight) < max_workers:
+                    claimed = self._claim_next_task(self.store, allowed)
+                    if claimed is None:
+                        break
+                    task, db_no, logical_no, _ = claimed
+                    in_flight.add(pool.submit(self._run_claimed_task, task, db_no, logical_no))
+                    dispatched = True
+
+                if in_flight:
+                    wait(in_flight, return_when=FIRST_COMPLETED)
+                    continue
+
+                if not dispatched:
+                    if budget_wind_down:
+                        self._cancel_remaining_for_budget(
+                            f"budget >= 80% wind-down ({used:,}/{max_tokens:,} tokens); skipped new analysis units"
+                        )
+                    break
+
+        # Finalize any unit whose tasks finished
+        for unit in self.store.list_units():
+            if unit.applicable and unit.status == UnitStatus.in_progress and unit.skill_id in self.skills:
+                self._maybe_finalize_unit(self.store, unit.id)
+
+        self.store.update_run_status(self.run_id, RunStatus.review_pending)
+
+        tasks = self.store.list_tasks()
+        units = self.store.list_units()
+        return ScheduleSummary(
+            run_id=self.run_id,
+            status=str(RunStatus.review_pending),
+            tasks_succeeded=sum(1 for t in tasks if t.status == TaskStatus.succeeded),
+            tasks_failed=sum(1 for t in tasks if t.status == TaskStatus.failed),
+            tasks_cancelled=sum(1 for t in tasks if t.status == TaskStatus.cancelled),
+            units_complete=sum(1 for u in units if u.status == UnitStatus.complete),
+            units_partial=sum(1 for u in units if u.status == UnitStatus.partial),
+            units_skipped_budget=sum(1 for u in units if u.status == UnitStatus.skipped_budget),
+            units_failed=sum(1 for u in units if u.status == UnitStatus.failed),
+            tokens_used=self._used_tokens(self.store),
+            budget_wind_down=budget_wind_down,
+            budget_exhausted=budget_exhausted,
+            recovered_tasks=recovered,
+        )

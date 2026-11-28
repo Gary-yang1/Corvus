@@ -1,0 +1,52 @@
+# Ground truth for the deserialization evaluation fixture. Excluded from the audit snapshot.
+fixture: deserialization-app
+description: 会话网关：Cookie 原生反序列化 + commons-collections 3.2.1、Fastjson 1.2.47、SnakeYAML，以及白名单 / SafeConstructor 对照
+skills: [deserialization]
+conventions: {}
+active_references:
+  deserialization: [references/jdk-readobject.md, references/fastjson-autotype.md]
+cases:
+  - id: deser-01-cookie-readobject
+    title: Filter 从 rememberMe Cookie Base64 解码后经 SerialHelper 原生 readObject，classpath 含 commons-collections 3.2.1
+    entry: com.acme.session.filter.RememberMeFilter#doFilter
+    sink: com.acme.session.support.SerialHelper#deserialize
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: DS-R1
+    defect: native readObject without class filter
+  - id: deser-02-mq-readobject-shared
+    title: Kafka 消息复用同一 SerialHelper#deserialize，与 deser-01 共根因
+    entry: com.acme.session.mq.SessionSyncListener#onMessage
+    sink: com.acme.session.support.SerialHelper#deserialize
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: DS-R1
+    defect: native readObject without class filter
+  - id: deser-03-fastjson-parseobject
+    title: Fastjson 1.2.47 单参数 JSON.parseObject(body)，未开启 SafeMode
+    entry: com.acme.session.web.IntegrationController#webhook
+    sink: com.alibaba.fastjson.JSON#parseObject
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: DS-R2
+    defect: fastjson autotype parseObject on untyped body
+  - id: deser-04-snakeyaml-load
+    title: SnakeYAML new Yaml().load(document) 默认构造器可实例化任意类型
+    entry: com.acme.session.web.IntegrationController#importRules
+    sink: org.yaml.snakeyaml.Yaml#load
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: DS-R3
+    defect: snakeyaml default constructor load
+  - id: deser-05-objectinputfilter-safe
+    title: 严格 ObjectInputFilter 白名单（SessionDto;String;!*）（安全对照）
+    entry: com.acme.session.web.IntegrationController#restoreSession
+    sink: java.io.ObjectInputStream#readObject
+    expected_prefilter: keep
+    expected_conclusion: verified_safe
+  - id: deser-06-safeconstructor-safe
+    title: new Yaml(new SafeConstructor(...)).load（安全对照）
+    entry: com.acme.session.web.IntegrationController#previewRules
+    sink: org.yaml.snakeyaml.Yaml#load
+    expected_prefilter: keep
+    expected_conclusion: verified_safe

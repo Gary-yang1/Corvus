@@ -1,0 +1,50 @@
+# Ground truth for the cmd-injection evaluation fixture. Excluded from the audit snapshot.
+fixture: cmd-injection-app
+description: 运维诊断控制台：共享 ShellRunner sh -c 拼接、不完整黑名单、ssh 参数注入、白名单数组传参对照与常量命令
+skills: [cmd-injection]
+conventions: {}
+cases:
+  - id: cmd-01-shared-shellrunner-ping
+    title: ping 接口拼接主机名进入 ShellRunner#run 的 sh -c
+    entry: com.acme.ops.web.DiagnosticsController#ping
+    sink: com.acme.ops.exec.ShellRunner#run
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: CI-R1
+    defect: shell -c string concatenation of request input
+  - id: cmd-02-shared-shellrunner-trace
+    title: traceroute 接口复用同一 ShellRunner#run，与 cmd-01 共根因
+    entry: com.acme.ops.web.DiagnosticsController#trace
+    sink: com.acme.ops.exec.ShellRunner#run
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: CI-R1
+    defect: shell -c string concatenation of request input
+  - id: cmd-03-incomplete-blacklist
+    title: 仅过滤 ; 与 &，可用 $() / 反引号 / 换行绕过
+    entry: com.acme.ops.web.DiagnosticsController#nslookup
+    sink: com.acme.ops.exec.LegacyCommandUtils#execLine
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: CI-R2
+    defect: incomplete blacklist misses $() and newline
+  - id: cmd-04-ssh-argument-injection
+    title: 未用 shell，但 ssh 目标参数可以 - 开头注入 -oProxyCommand
+    entry: com.acme.ops.web.DiagnosticsController#uptime
+    sink: com.acme.ops.exec.RemoteProbe#uptime
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: CI-R3
+    defect: ssh option injection via leading dash target
+  - id: cmd-05-whitelist-array-safe
+    title: 主机名正则白名单（禁止前导 -）+ 数组传参给非 shell 进程（安全对照）
+    entry: com.acme.ops.web.DiagnosticsController#safePing
+    sink: com.acme.ops.exec.RemoteProbe#safePing
+    expected_prefilter: keep
+    expected_conclusion: verified_safe
+  - id: cmd-06-constant-command
+    title: new ProcessBuilder("uname", "-r") 全常量参数，预筛排除
+    entry: com.acme.ops.web.DiagnosticsController#kernel
+    sink: com.acme.ops.exec.RemoteProbe#kernelVersion
+    expected_prefilter: exclude
+    expected_conclusion: verified_safe

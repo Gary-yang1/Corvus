@@ -1,0 +1,76 @@
+# Ground truth for the tenant-idor evaluation fixture. Excluded from the audit snapshot.
+fixture: tenant-idor-app
+description: 多租户订单服务：丢参越权、共享热点方法越权、伪造租户、MyBatis-Plus ignoreTable、外部组件缺口与安全对照
+skills: [tenant-idor]
+conventions:
+  tenant.column: tenant_id
+  tenant.identity_source: "com.acme.tenant.security.SecurityUtils#currentTenantId()"
+  tenant.tables: "orders,invoice,audit_log"
+  tenant.global_filter: "MyBatis-Plus TenantLineInnerInterceptor (MybatisPlusConfig, ignoreTable: audit_log)"
+active_references:
+  tenant-idor: [references/mybatis-plus-tenant.md]
+cases:
+  - id: tidor-01-drop-param
+    title: 发票下载按主键查询，SQL 丢失 tenant_id 条件
+    entry: com.acme.tenant.web.InvoiceController#download
+    sink: mybatis:com.acme.tenant.mapper.InvoiceMapper.selectPdfPath
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: TI-R1
+    defect: invoice select without tenant_id
+  - id: tidor-02-shared-hot-mapper-a
+    title: 订单详情经共享热点方法 OrderFacade#loadOrder 读取订单，SQL 无租户条件
+    entry: com.acme.tenant.web.OrderController#detail
+    sink: mybatis:com.acme.tenant.mapper.OrderMapper.selectByNo
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: TI-R2
+    defect: orders select by order_no without tenant_id
+  - id: tidor-03-shared-hot-mapper-b
+    title: 报表快照复用同一热点方法，与 tidor-02 共根因
+    entry: com.acme.tenant.web.ReportController#orderSnapshot
+    sink: mybatis:com.acme.tenant.mapper.OrderMapper.selectByNo
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: TI-R2
+    defect: orders select by order_no without tenant_id
+  - id: tidor-04-forged-tenant-param
+    title: 租户 ID 来自请求参数，可伪造
+    entry: com.acme.tenant.web.OrderController#detailForTenant
+    sink: mybatis:com.acme.tenant.mapper.OrderMapper.selectForTenant
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: TI-R3
+    defect: tenant_id bound from request parameter
+  - id: tidor-05-identity-bound-safe
+    title: 租户值来自登录身份且 SQL 严格过滤（安全对照）
+    entry: com.acme.tenant.web.OrderController#myOrder
+    sink: mybatis:com.acme.tenant.mapper.OrderMapper.selectForTenant
+    expected_prefilter: keep
+    expected_conclusion: verified_safe
+  - id: tidor-06-include-tenant-filter-safe
+    title: <include refid="tenantFilter"/> 片段隐式追加租户条件（安全对照）
+    entry: com.acme.tenant.web.OrderController#filteredOrder
+    sink: mybatis:com.acme.tenant.mapper.OrderMapper.selectWithFilter
+    expected_prefilter: keep
+    expected_conclusion: verified_safe
+  - id: tidor-07-mp-ignore-table
+    title: MyBatis-Plus 租户插件对 audit_log 表 ignoreTable，审计日志跨租户可读
+    entry: com.acme.tenant.web.ReportController#auditTrail
+    sink: mybatis:com.acme.tenant.mapper.AuditLogMapper.selectByOperator
+    expected_prefilter: keep
+    expected_conclusion: vulnerable
+    expected_root_group: TI-R4
+    defect: audit_log ignored by TenantLineHandler.ignoreTable
+  - id: tidor-08-external-impl-gap
+    title: BillingClient 实现在范围外的外部 jar 中，只能给出 partial + Gap
+    entry: com.acme.tenant.web.InvoiceController#statements
+    sink: java:com.acme.tenant.client.BillingClient#listStatements
+    expected_prefilter: keep
+    expected_conclusion: gap
+    gap_type: out_of_scope
+  - id: tidor-09-no-sink-pure-return
+    title: 纯常量返回、无数据读取，预筛直接排除
+    entry: com.acme.tenant.web.ReportController#version
+    expected_prefilter: exclude
+    expected_conclusion: verified_safe

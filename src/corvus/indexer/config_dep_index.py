@@ -1,0 +1,209 @@
+"""Build coordinates, application settings, and Java security controls."""
+
+from pathlib import Path
+import re
+
+from lxml import etree
+import yaml
+
+from . import _Index
+from .java_index import JavaIndex, _annotation_name, _annotations
+from .mybatis_index import xml_parser
+from ..models import SymbolRecord, config_symbol_id, dep_symbol_id
+
+
+_PROPERTY_REF = re.compile(r"\$\{([^}]+)\}")
+_GRADLE_DEP = re.compile(
+    r"""(?m)^\s*(?:api|implementation|compile|compileOnly|compileOnlyApi|runtime|runtimeOnly|"""
+    r"""testImplementation|testCompile|testRuntimeOnly|annotationProcessor|classpath|kapt)\s*"""
+    r"""(?:\(\s*)?(?:platform\s*\(\s*|enforcedPlatform\s*\(\s*)?"""
+    r"""(?P<quote>['"])(?P<group>[\w.-]+):(?P<artifact>[\w.-]+):(?P<version>[^:'"\r\n]+)(?P=quote)""",
+)
+_CONTROLS = {
+    "org.apache.ibatis.plugin.Interceptor": "mybatis_interceptor",
+    "com.baomidou.mybatisplus.extension.plugins.inner.TenantLineInnerInterceptor": "tenant_interceptor",
+    "javax.servlet.Filter": "filter",
+    "jakarta.servlet.Filter": "filter",
+    "org.springframework.web.servlet.HandlerInterceptor": "interceptor",
+    "org.springframework.security.web.SecurityFilterChain": "spring_security",
+    "org.springframework.security.config.annotation.web.configuration.WebSecurityConfigurerAdapter": "spring_security",
+    "java.io.ObjectInputFilter": "object_input_filter",
+    "com.fasterxml.jackson.databind.jsontype.PolymorphicTypeValidator": "polymorphic_type_validator",
+    "com.fasterxml.jackson.databind.jsontype.BasicPolymorphicTypeValidator": "polymorphic_type_validator",
+}
+
+
+def _dependency(index: _Index, path: str, line: int, group: str, artifact: str, version: str) -> None:
+    symbol = dep_symbol_id(group, artifact, version)
+    occurrence = {"path": path, "line": line}
+    if symbol in index.details:
+        index.details[symbol]["occurrences"].append(occurrence)
+        return
+    index.add_symbol(
+        SymbolRecord(id=symbol, kind="dep", path=path, start_line=line, end_line=line, signature=f"{group}:{artifact}:{version}"),
+        group_id=group, artifact_id=artifact, version=version, occurrences=[occurrence],
+    )
+
+
+def _maven(index: _Index, path: Path, relative: str) -> None:
+    root = etree.parse(str(path), parser=xml_parser()).getroot()
+    namespace = etree.QName(root).namespace
+    ns = {"": namespace} if namespace else {}
+
+    def value(node: etree._Element, key: str) -> str:
+        return node.findtext(key, default="", namespaces=ns).strip()
+
+    properties = {
+        etree.QName(node).localname: (node.text or "").strip()
+        for node in root.findall("properties/*", namespaces=ns) if isinstance(node.tag, str)
+    }
+    for key in ("groupId", "artifactId", "version"):
+        coordinate = value(root, key) or value(root, f"parent/{key}")
+        properties[f"project.{key}"] = properties[f"pom.{key}"] = coordinate
+        parent = value(root, f"parent/{key}")
+        properties[f"project.parent.{key}"] = properties[f"parent.{key}"] = parent
+
+    def expand(text: str, seen: frozenset[str] = frozenset()) -> str:
+        return _PROPERTY_REF.sub(
+            lambda match: expand(properties[match[1]], seen | {match[1]})
+            if match[1] in properties and match[1] not in seen else match[0],
+            text,
+        )
+
+    managed = {}
+    for node in root.findall("dependencyManagement/dependencies/dependency", namespaces=ns):
+        group, artifact, version = (expand(value(node, key)) for key in ("groupId", "artifactId", "version"))
+        if version:
+            managed[group, artifact] = version
+    dependencies = root.findall("dependencies/dependency", namespaces=ns)
+    dependencies.extend(root.findall("dependencyManagement/dependencies/dependency", namespaces=ns))
+    dependencies.extend(root.findall("profiles/profile/dependencies/dependency", namespaces=ns))
+    for node in dependencies:
+        group, artifact, version = (expand(value(node, key)) for key in ("groupId", "artifactId", "version"))
+        if group and artifact:
+            version = version or managed.get((group, artifact), "")
+            _dependency(index, relative, node.sourceline, group, artifact, version)
+
+
+def _gradle(index: _Index, path: Path, relative: str) -> None:
+    source = path.read_text(encoding="utf-8")
+    source = re.sub(r"/\*.*?\*/", lambda match: re.sub(r"[^\n]", " ", match[0]), source, flags=re.S)
+    for match in _GRADLE_DEP.finditer(source):
+        line = source.count("\n", 0, match.start("group")) + 1
+        _dependency(index, relative, line, match["group"], match["artifact"], match["version"])
+
+
+def _config(index: _Index, path: str, key: str, value: str, start: int, end: int) -> None:
+    symbol = config_symbol_id(path, key)
+    occurrence = {"line": start, "end_line": end, "value": value}
+    if symbol in index.details:
+        index.details[symbol]["occurrences"].append(occurrence)
+        return
+    index.add_symbol(
+        SymbolRecord(id=symbol, kind="config", path=path, start_line=start, end_line=end, signature=key),
+        key=key, value=value, occurrences=[occurrence],
+    )
+
+
+def _yaml_settings(index: _Index, path: Path, relative: str) -> None:
+    def flatten(node: yaml.Node, prefix: str, start: int, ancestors: frozenset[int]) -> None:
+        if id(node) in ancestors:
+            return
+        ancestors = ancestors | {id(node)}
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if isinstance(key, yaml.ScalarNode):
+                    flatten(value, f"{prefix}.{key.value}" if prefix else key.value, key.start_mark.line + 1, ancestors)
+        elif isinstance(node, yaml.SequenceNode):
+            for n, value in enumerate(node.value):
+                flatten(value, f"{prefix}[{n}]", value.start_mark.line + 1, ancestors)
+        elif prefix:
+            end = node.end_mark.line + bool(node.end_mark.column)
+            _config(index, relative, prefix, node.value, start, max(start, end))
+
+    for document in yaml.compose_all(path.read_text(encoding="utf-8"), Loader=yaml.SafeLoader):
+        if document is not None:
+            flatten(document, "", 1, frozenset())
+
+
+def _unescape_property(text: str) -> str:
+    escapes = {"t": "\t", "r": "\r", "n": "\n", "f": "\f"}
+
+    def unescape(match: re.Match[str]) -> str:
+        return chr(int(match[1][1:], 16)) if match[1].startswith("u") and len(match[1]) == 5 else escapes.get(match[1], match[1])
+
+    return re.sub(r"\\(u[0-9a-fA-F]{4}|.)", unescape, text)
+
+
+def _properties(index: _Index, path: Path, relative: str) -> None:
+    key_value = re.compile(r"((?:\\.|[^\s:=\\])+)(?:\s*[:=]\s*|\s+)?(.*)")
+    pending = ""
+    start = 0
+    for line, physical in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        physical = physical.lstrip()
+        if not pending:
+            if not physical or physical.startswith(("#", "!")):
+                continue
+            start = line
+        pending += physical
+        if (len(pending) - len(pending.rstrip("\\"))) % 2:
+            pending = pending[:-1]
+            continue
+        match = key_value.fullmatch(pending)
+        if match:
+            _config(index, relative, _unescape_property(match[1]), _unescape_property(match[2]), start, line)
+        pending = ""
+
+
+def _manifest(index: _Index, path: Path, relative: str) -> None:
+    headers = []
+    for line, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if text.startswith(" ") and headers:
+            key, value, start, _ = headers[-1]
+            headers[-1] = key, value + text[1:], start, line
+        elif ": " in text:
+            key, value = text.split(": ", 1)
+            headers.append((key, value, line, line))
+    for key, value, start, end in headers:
+        _config(index, relative, key, value, start, end)
+
+
+def index_config_dependencies(index: _Index, root: Path, paths: list[Path]) -> set[Path]:
+    indexed = set()
+    for path in paths:
+        relative = path.relative_to(root).as_posix()
+        if path.name == "pom.xml":
+            _maven(index, path, relative)
+        elif path.name in {"build.gradle", "build.gradle.kts"}:
+            _gradle(index, path, relative)
+        elif path.name.startswith("application") and path.suffix in {".yml", ".yaml"}:
+            _yaml_settings(index, path, relative)
+        elif path.name.startswith("application") and path.suffix == ".properties":
+            _properties(index, path, relative)
+        elif path.name == "MANIFEST.MF":
+            _manifest(index, path, relative)
+        else:
+            continue
+        indexed.add(path)
+    return indexed
+
+
+def index_java_controls(index: _Index, java: JavaIndex) -> None:
+    def add(symbol_id: str, category: str, control: str) -> None:
+        index.add_target(symbol_id, "config", category, control)
+
+    for cls in java.classes.values():
+        if any(_annotation_name(ann) == "Aspect" for ann in _annotations(cls.node)):
+            add(cls.id, "aspect", "Aspect")
+        control_types = set(java.lineage(cls.name))
+        control_types.update(binding.type for binding in cls.fields.values())
+        control_types.update(method.return_type for methods in cls.methods.values() for method in methods)
+        for control in sorted(control_types.intersection(_CONTROLS)):
+            add(cls.id, _CONTROLS[control], control)
+
+    for call in java.calls:
+        control = call.owner.split(".Config", 1)[0]
+        if call.owner == "java.io.ObjectInputStream" and call.name == "setObjectInputFilter":
+            control = "java.io.ObjectInputFilter"
+        if control in _CONTROLS:
+            add(call.method.owner.id, _CONTROLS[control], control)

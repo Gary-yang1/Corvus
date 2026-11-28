@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="demo.cards.CardMapper">
+    <select id="previewTitle" resultType="string">
+        SELECT title FROM training_card
+        WHERE card_code = #{code}
+    </select>
+
+    <select id="memberTitle" resultType="string">
+        SELECT title FROM training_card
+        WHERE tenant_id = #{tenantId} AND card_code = #{code}
+    </select>
+</mapper>

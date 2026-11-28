@@ -1,0 +1,896 @@
+"""Three-mode deterministic prefilter (entry / sink / config) per docs/analysis.md §2.
+
+Principle (ADR-007): never drop a unit unless proven unreachable with a closed call graph
+or proven compile-time constant sink arguments. Anything uncertain stays retained.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+import hashlib
+import json
+import re
+from typing import Any
+
+from .indexer import MapperStatement, SinkSite
+from .indexer.query import q_config, q_deps, q_entries, q_filters, q_mapper, q_sinks
+from .models import (
+    AuditUnit,
+    EdgeRecord,
+    ExploreEvent,
+    SkillSpec,
+    SymbolRecord,
+    TargetSymbol,
+    UnitMode,
+    UnitStatus,
+)
+from .snapshot import path_matches
+from .store import BlackboardStore
+
+_GRAPH_EDGES = frozenset({"call", "dispatch", "mapper", "reads_table", "writes_table", "include"})
+_CALL_EDGES = frozenset({"call", "dispatch", "mapper", "include"})
+
+# Calls that imply reflection or dynamic proxy dispatch must ALWAYS keep the closure open.
+_DYNAMIC_DISPATCH_MARKERS = (
+    "java.lang.reflect.",
+    "java.lang.invoke.",
+    "java.lang.Class#forName",
+    "java.lang.Class#newInstance",
+    "java.lang.Class#getMethod",
+    "java.lang.Class#getDeclaredMethod",
+    "java.lang.ClassLoader#",
+    "java.util.ServiceLoader#",
+    "ReflectionUtils#",
+    "BeanUtils#",
+    "AopProxy",
+    "MethodInterceptor",
+)
+
+# Standard JDK packages that cannot conceal a business DAO / MyBatis query.
+_BENIGN_JDK_PREFIXES = (
+    "java:java.lang.",
+    "java:java.util.",
+    "java:java.io.",
+    "java:java.nio.",
+    "java:java.math.",
+    "java:java.time.",
+    "java:java.text.",
+    "java:java.security.",
+    "java:java.net.URI",
+    "java:java.net.URLEncoder",
+    "java:java.net.URLDecoder",
+)
+
+# Simple JDK class names that appear in un-typed chained calls (e.g. Base64.getDecoder()#decode).
+_BENIGN_JDK_SIMPLE_ROOTS = frozenset({
+    "Arrays", "Base64", "BigDecimal", "BigInteger", "Boolean", "Byte", "Character",
+    "Collections", "Collectors", "Double", "Duration", "Files", "Float", "Instant",
+    "Integer", "LocalDate", "LocalDateTime", "Long", "Math", "Matcher", "ObjectInputFilter",
+    "Objects", "Optional", "Paths", "Pattern", "Short", "StandardCharsets", "Stream",
+    "String", "StringBuilder", "StringBuffer", "System", "Thread", "UUID",
+})
+
+_PROCESS_BUILDER_SETUP = frozenset({
+    "java.lang.ProcessBuilder#<init>",
+    "java.lang.ProcessBuilder#command",
+})
+_PROCESS_BUILDER_START = "java.lang.ProcessBuilder#start"
+
+
+# ---------------------------------------------------------------- helpers
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _unit_id(skill_id: str, *parts: str) -> str:
+    payload = "|".join([skill_id, *parts]).encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()[:12]
+    return f"U-{skill_id}-{digest}"
+
+
+def _next_event_seq(store: BlackboardStore, run_id: str) -> int:
+    events = store.list_explore_events(run_id)
+    return (events[-1].seq + 1) if events else 1
+
+
+def _load_field_types(store: BlackboardStore) -> dict[tuple[str, str], str]:
+    """Return {(owner_fqcn, field_name): resolved_type} from T03 index_details when available."""
+    has_table = store.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='index_details'"
+    ).fetchone()
+    if has_table is None:
+        return {}
+    rows = store.conn.execute(
+        "SELECT s.id, d.detail_json FROM symbols s JOIN index_details d ON s.id = d.id WHERE s.kind = 'field'"
+    ).fetchall()
+    field_types: dict[tuple[str, str], str] = {}
+    for row in rows:
+        sid = row["id"].removeprefix("java:")
+        owner, _, field_name = sid.rpartition(".")
+        if owner and field_name:
+            detail = json.loads(row["detail_json"])
+            if isinstance(detail.get("type"), str):
+                field_types[(owner, field_name)] = detail["type"]
+    return field_types
+
+
+def _is_dynamic_dispatch(symbol_id: str) -> bool:
+    return any(marker in symbol_id for marker in _DYNAMIC_DISPATCH_MARKERS)
+
+
+def _is_benign_jdk_call(
+    edge: EdgeRecord,
+    symbols_by_id: dict[str, SymbolRecord],
+    field_types: dict[tuple[str, str], str],
+) -> bool:
+    """Return True iff an unresolved call targets a benign JDK stdlib utility (not reflection/project code)."""
+    dst = edge.dst
+    if _is_dynamic_dispatch(dst):
+        return False
+    # Any symbol declared in the snapshot (e.g. an unimplemented project interface) is NOT benign.
+    sym = symbols_by_id.get(dst)
+    if sym is not None and sym.path:
+        return False
+    if dst.startswith(_BENIGN_JDK_PREFIXES):
+        return True
+    # Check chained expressions rooted at a JDK class or a JDK-typed field of the caller's class.
+    owner_expr = dst.removeprefix("java:").partition("#")[0]
+    root_ident = re.split(r"[.(\[]", owner_expr, maxsplit=1)[0]
+    if root_ident in _BENIGN_JDK_SIMPLE_ROOTS:
+        return True
+    caller_owner = edge.src.removeprefix("java:").partition("#")[0]
+    if caller_owner and root_ident:
+        ftype = field_types.get((caller_owner, root_ident), "")
+        if ftype and f"java:{ftype}".startswith(_BENIGN_JDK_PREFIXES) and not _is_dynamic_dispatch(ftype):
+            return True
+    return False
+
+
+def _strip_java_sig(symbol_id: str) -> str:
+    s = symbol_id.removeprefix("java:")
+    return s.split("(", 1)[0] if "#" in s else s
+
+
+def _sink_matches_patterns(site: SinkSite, patterns: list[str]) -> bool:
+    if not patterns:
+        return True
+    stripped = _strip_java_sig(site.symbol_id)
+    candidates = (site.path_or_pattern, stripped, site.symbol_id, site.protocol_or_category)
+    for pat in patterns:
+        clean = pat.removeprefix("java:")
+        for cand in candidates:
+            if not cand:
+                continue
+            if cand == pat or cand == clean or fnmatchcase(cand, pat) or fnmatchcase(cand, clean):
+                return True
+    return False
+
+
+def _collect_dep_files(
+    symbol_ids: set[str],
+    symbols_by_id: dict[str, SymbolRecord],
+    extra_paths: list[str] | None = None,
+) -> list[str]:
+    paths: set[str] = set(extra_paths or ())
+    for sid in symbol_ids:
+        sym = symbols_by_id.get(sid)
+        if sym is not None and sym.path:
+            paths.add(sym.path)
+    return sorted(paths)
+
+
+def _conventions_map(store: BlackboardStore) -> dict[str, str]:
+    """Return non-rejected conventions keyed by key, preferring confirmed over proposed."""
+    result: dict[str, str] = {}
+    for conv in store.list_conventions():
+        if conv.status == "rejected":
+            continue
+        if conv.key not in result or conv.status == "confirmed":
+            result[conv.key] = conv.value
+    return result
+
+
+def _parse_list_value(raw: str) -> list[str]:
+    raw = raw.strip()
+    if not raw:
+        return []
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except json.JSONDecodeError:
+            pass
+    return [part.strip() for part in re.split(r"[,;\s]+", raw) if part.strip()]
+
+
+# ---------------------------------------------------------------- forward / backward graph helpers
+
+def _build_adj(edges: list[EdgeRecord], allowed_kinds: frozenset[str]) -> tuple[dict[str, list[EdgeRecord]], dict[str, list[EdgeRecord]]]:
+    fwd: dict[str, list[EdgeRecord]] = defaultdict(list)
+    bwd: dict[str, list[EdgeRecord]] = defaultdict(list)
+    for edge in edges:
+        if edge.kind in allowed_kinds:
+            fwd[edge.src].append(edge)
+            bwd[edge.dst].append(edge)
+    return fwd, bwd
+
+
+def _forward_closure(
+    start: str,
+    fwd: dict[str, list[EdgeRecord]],
+    max_depth: int,
+) -> tuple[set[str], list[EdgeRecord], dict[str, list[str]]]:
+    """Bounded forward BFS returning (visited_symbols, traversed_edges, shortest_path_to_symbol)."""
+    visited: set[str] = {start}
+    paths: dict[str, list[str]] = {start: [start]}
+    traversed: list[EdgeRecord] = []
+    queue: deque[tuple[str, int]] = deque([(start, 0)])
+    while queue:
+        cur, depth = queue.popleft()
+        if depth >= max_depth:
+            continue
+        for edge in fwd.get(cur, ()):
+            traversed.append(edge)
+            if edge.dst not in visited:
+                visited.add(edge.dst)
+                paths[edge.dst] = [*paths[cur], edge.dst]
+                queue.append((edge.dst, depth + 1))
+    return visited, traversed, paths
+
+
+def _backward_slice(
+    start: str,
+    bwd: dict[str, list[EdgeRecord]],
+    max_depth: int,
+) -> tuple[set[str], dict[str, list[str]]]:
+    """Bounded backward BFS returning (visited_symbols, shortest_forward_chain_from_symbol_to_start)."""
+    visited: set[str] = {start}
+    chains: dict[str, list[str]] = {start: [start]}
+    queue: deque[tuple[str, int]] = deque([(start, 0)])
+    while queue:
+        cur, depth = queue.popleft()
+        if depth >= max_depth:
+            continue
+        for edge in bwd.get(cur, ()):
+            if edge.src not in visited:
+                visited.add(edge.src)
+                chains[edge.src] = [edge.src, *chains[cur]]
+                queue.append((edge.src, depth + 1))
+    return visited, chains
+
+
+def unit_closure_symbols(
+    store: BlackboardStore,
+    unit: AuditUnit,
+    closure_depth: int = 12,
+) -> set[str]:
+    """Return all symbols belonging to a unit's call closure / slice."""
+    edges = store.list_edges()
+    fwd, bwd = _build_adj(edges, _GRAPH_EDGES)
+    targets = {t.id: t for t in store.list_targets()}
+    target = targets.get(unit.target_id)
+    if target is None:
+        return set()
+
+    if unit.unit_mode == UnitMode.entry:
+        visited, _, _ = _forward_closure(target.symbol_id, fwd, closure_depth)
+        return visited
+
+    if unit.unit_mode == UnitMode.sink:
+        chain = unit.prefilter.get("chain")
+        if isinstance(chain, list) and chain:
+            result = {s for s in chain if isinstance(s, str)}
+            sink_caller = unit.prefilter.get("sink_caller")
+            if isinstance(sink_caller, str):
+                result.add(sink_caller)
+            return result
+        visited, _ = _backward_slice(target.symbol_id, bwd, closure_depth)
+        return visited
+
+    return {target.symbol_id}
+
+
+# ---------------------------------------------------------------- mode A: entry (forward)
+
+def _resolve_entry_target_sinks(
+    store: BlackboardStore,
+    skill: SkillSpec,
+    conventions: dict[str, str],
+) -> set[str]:
+    """Determine target sink symbol IDs for a forward (`unit_mode == 'entry'`) skill."""
+    extra = skill.prefilter.model_extra or {}
+    sink_type = str(extra.get("sink", "")).strip()
+    sink_filter = str(extra.get("sink_filter", "")).strip()
+    target_sinks: set[str] = set()
+
+    if skill.prefilter.sink_patterns:
+        for site in q_sinks(store):
+            if site.enabled and _sink_matches_patterns(site, skill.prefilter.sink_patterns):
+                target_sinks.add(site.symbol_id)
+                if site.caller_symbol:
+                    target_sinks.add(site.caller_symbol)
+
+    if sink_type == "mybatis_statement" or not target_sinks:
+        mappers: list[MapperStatement] = q_mapper(store)
+        if mappers:
+            # Resolve multi-tenant tables if convention is available
+            multi_tenant_tables: set[str] = set()
+            if "tenant.tables" in conventions:
+                multi_tenant_tables.update(t.lower() for t in _parse_list_value(conventions["tenant.tables"]))
+
+            col_var = re.search(r"\$([A-Za-z0-9_.-]+)", sink_filter)
+            col_key = col_var.group(1) if col_var else "tenant.column"
+            col_name = conventions.get(col_key, "").strip().lower()
+            if col_name:
+                for stmt in mappers:
+                    cols = {c.lower() for c in stmt.where_columns}
+                    if col_name in cols or re.search(rf"\b{re.escape(col_name)}\b", stmt.sql, re.IGNORECASE):
+                        multi_tenant_tables.update(t.lower() for t in stmt.tables)
+
+            if multi_tenant_tables:
+                for stmt in mappers:
+                    if any(t.lower() in multi_tenant_tables for t in stmt.tables):
+                        target_sinks.add(stmt.id)
+            else:
+                # Conservative fallback: unable to determine scoped tables -> all mapper SQL are sinks.
+                target_sinks.update(stmt.id for stmt in mappers)
+
+    return target_sinks
+
+
+def _prefilter_entry_skill(
+    store: BlackboardStore,
+    skill: SkillSpec,
+    closure_depth: int,
+    symbols_by_id: dict[str, SymbolRecord],
+    fwd: dict[str, list[EdgeRecord]],
+    field_types: dict[tuple[str, str], str],
+    conventions: dict[str, str],
+) -> tuple[list[AuditUnit], list[dict[str, Any]]]:
+    extra = skill.prefilter.model_extra or {}
+    depth = int(extra.get("closure_depth", closure_depth))
+    target_sinks = _resolve_entry_target_sinks(store, skill, conventions)
+    entries = [e for e in q_entries(store) if e.enabled]
+
+    units: list[AuditUnit] = []
+    events_spec: list[dict[str, Any]] = []
+
+    for entry in entries:
+        visited, traversed, paths = _forward_closure(entry.symbol_id, fwd, depth)
+        hit_sinks = sorted(visited & target_sinks)
+        open_edges = sorted({
+            e.dst for e in traversed
+            if (not e.resolved and not _is_benign_jdk_call(e, symbols_by_id, field_types))
+            or _is_dynamic_dispatch(e.dst)
+        })
+        dep_files = _collect_dep_files(visited, symbols_by_id)
+        uid = _unit_id(skill.id, entry.id)
+
+        if hit_sinks:
+            first_sink = hit_sinks[0]
+            chain = paths.get(first_sink, [entry.symbol_id, first_sink])
+            unit = AuditUnit(
+                id=uid,
+                unit_mode=UnitMode.entry,
+                target_id=entry.id,
+                skill_id=skill.id,
+                applicable=True,
+                prefilter={
+                    "verdict": "reach",
+                    "entry_symbol": entry.symbol_id,
+                    "sinks": hit_sinks,
+                    "chain": chain,
+                    "unresolved_edges": open_edges,
+                    "priority": 2,
+                },
+                status=UnitStatus.pending,
+                reason=f"prefilter retained (reach): reaches {len(hit_sinks)} target sink(s) ({', '.join(hit_sinks[:3])})",
+                dep_files=dep_files,
+            )
+            events_spec.append({
+                "event_type": "node_born",
+                "state": "exploring",
+                "badge": "预筛保留",
+                "src_symbol": entry.symbol_id,
+                "dst_symbol": chain[1] if len(chain) > 1 else first_sink,
+                "detail": {"unit_id": uid, "verdict": "reach", "sinks": hit_sinks, "detail": unit.reason},
+            })
+        elif open_edges:
+            first_open = open_edges[0]
+            chain = paths.get(first_open, [entry.symbol_id, first_open])
+            unit = AuditUnit(
+                id=uid,
+                unit_mode=UnitMode.entry,
+                target_id=entry.id,
+                skill_id=skill.id,
+                applicable=True,
+                prefilter={
+                    "verdict": "no_reach_open",
+                    "entry_symbol": entry.symbol_id,
+                    "sinks": [],
+                    "chain": chain,
+                    "unresolved_edges": open_edges,
+                    "priority": 1,
+                },
+                status=UnitStatus.pending,
+                reason=f"prefilter retained (no_reach_open): {len(open_edges)} unresolved/dynamic edge(s) ({open_edges[0]})",
+                dep_files=dep_files,
+            )
+            events_spec.append({
+                "event_type": "node_born",
+                "state": "exploring",
+                "badge": "未闭合保留",
+                "src_symbol": entry.symbol_id,
+                "dst_symbol": first_open,
+                "detail": {"unit_id": uid, "verdict": "no_reach_open", "unresolved_edges": open_edges, "detail": unit.reason},
+            })
+        else:
+            unit = AuditUnit(
+                id=uid,
+                unit_mode=UnitMode.entry,
+                target_id=entry.id,
+                skill_id=skill.id,
+                applicable=False,
+                prefilter={
+                    "verdict": "no_reach_closed",
+                    "entry_symbol": entry.symbol_id,
+                    "sinks": [],
+                    "chain": [entry.symbol_id],
+                    "unresolved_edges": [],
+                    "priority": 0,
+                },
+                status=UnitStatus.not_applicable,
+                reason="prefilter excluded (no_reach_closed): closed call graph reaches no target sink",
+                dep_files=dep_files,
+            )
+            events_spec.append({
+                "event_type": "pruned",
+                "state": "pruned",
+                "badge": "预筛排除",
+                "src_symbol": entry.symbol_id,
+                "dst_symbol": None,
+                "detail": {"unit_id": uid, "verdict": "no_reach_closed", "detail": unit.reason},
+            })
+
+        units.append(unit)
+
+    return units, events_spec
+
+
+# ---------------------------------------------------------------- mode B: sink (backward)
+
+def _collapse_process_builder_sites(sites: list[SinkSite]) -> list[SinkSite]:
+    """Avoid double-counting ProcessBuilder#<init>/#command when the same caller also calls #start."""
+    callers_with_start = {
+        site.caller_symbol
+        for site in sites
+        if site.origin_id is None and site.path_or_pattern == _PROCESS_BUILDER_START
+    }
+    collapsed: list[SinkSite] = []
+    for site in sites:
+        if site.path_or_pattern in _PROCESS_BUILDER_SETUP and site.caller_symbol in callers_with_start:
+            continue
+        collapsed.append(site)
+    return collapsed
+
+
+def _prefilter_sink_skill(
+    store: BlackboardStore,
+    skill: SkillSpec,
+    closure_depth: int,
+    symbols_by_id: dict[str, SymbolRecord],
+    bwd: dict[str, list[EdgeRecord]],
+) -> tuple[list[AuditUnit], list[dict[str, Any]]]:
+    extra = skill.prefilter.model_extra or {}
+    slice_depth = int(extra.get("slice_depth", closure_depth))
+    exclude_const = str(extra.get("exclude_when", "")) == "all_sink_args_compile_time_constants"
+
+    matched_sites = [
+        site for site in q_sinks(store)
+        if site.enabled and _sink_matches_patterns(site, skill.prefilter.sink_patterns)
+    ]
+    matched_sites = _collapse_process_builder_sites(matched_sites)
+
+    base_sites = [site for site in matched_sites if site.origin_id is None]
+    overrides_by_origin: dict[str, dict[str, SinkSite]] = defaultdict(dict)
+    for site in matched_sites:
+        if site.origin_id and site.context_symbol:
+            overrides_by_origin[site.origin_id][site.context_symbol] = site
+
+    enabled_entries = {e.symbol_id for e in q_entries(store) if e.enabled}
+    # If skill references dependency/config files (e.g. deserialization), include those paths in dep_files.
+    extra_config_paths: list[str] = []
+    if skill.prefilter.config_patterns:
+        for sym in (*q_deps(store), *q_config(store)):
+            if sym.path and path_matches(sym.path, skill.prefilter.config_patterns):
+                extra_config_paths.append(sym.path)
+
+    units: list[AuditUnit] = []
+    events_spec: list[dict[str, Any]] = []
+
+    for base in base_sites:
+        start_caller = base.caller_symbol or base.symbol_id
+        visited, chains = _backward_slice(start_caller, bwd, slice_depth)
+        reachable_entries = sorted(visited & enabled_entries)
+        origin_overrides = overrides_by_origin.get(base.id, {})
+
+        if reachable_entries:
+            for entry_sym in reachable_entries:
+                caller_chain = chains[entry_sym]
+                full_chain = [*caller_chain, base.symbol_id] if caller_chain[-1] != base.symbol_id else list(caller_chain)
+
+                # Check if any node along entry -> caller has a proven compile-time constant override
+                const_override = next(
+                    (origin_overrides[node] for node in caller_chain if node in origin_overrides and origin_overrides[node].all_args_constant),
+                    None,
+                )
+                effective_site = const_override or base
+                is_const = bool(effective_site.all_args_constant)
+                dep_files = _collect_dep_files(set(full_chain), symbols_by_id, extra_config_paths)
+                if base.path and base.path not in dep_files:
+                    dep_files = sorted([*dep_files, base.path])
+
+                uid = _unit_id(skill.id, entry_sym, base.id)
+                if exclude_const and is_const:
+                    unit = AuditUnit(
+                        id=uid,
+                        unit_mode=UnitMode.sink,
+                        target_id=effective_site.id,
+                        skill_id=skill.id,
+                        applicable=False,
+                        prefilter={
+                            "verdict": "no_reach_closed",
+                            "entry_symbol": entry_sym,
+                            "sink_symbol": base.symbol_id,
+                            "sink_caller": base.caller_symbol,
+                            "sink_pattern": base.path_or_pattern,
+                            "all_args_constant": True,
+                            "chain": full_chain,
+                            "entries": [entry_sym],
+                            "sinks": [base.symbol_id],
+                            "priority": 0,
+                        },
+                        status=UnitStatus.not_applicable,
+                        reason=(
+                            f"prefilter excluded (no_reach_closed): all arguments to {base.path_or_pattern} "
+                            f"from {entry_sym} are compile-time constants"
+                        ),
+                        dep_files=dep_files,
+                    )
+                    events_spec.append({
+                        "event_type": "pruned",
+                        "state": "pruned",
+                        "badge": "常量排除",
+                        "src_symbol": entry_sym,
+                        "dst_symbol": full_chain[1] if len(full_chain) > 1 else base.symbol_id,
+                        "detail": {"unit_id": uid, "verdict": "no_reach_closed", "detail": unit.reason},
+                    })
+                else:
+                    unit = AuditUnit(
+                        id=uid,
+                        unit_mode=UnitMode.sink,
+                        target_id=base.id,
+                        skill_id=skill.id,
+                        applicable=True,
+                        prefilter={
+                            "verdict": "reach",
+                            "entry_symbol": entry_sym,
+                            "sink_symbol": base.symbol_id,
+                            "sink_caller": base.caller_symbol,
+                            "sink_pattern": base.path_or_pattern,
+                            "all_args_constant": False,
+                            "chain": full_chain,
+                            "entries": [entry_sym],
+                            "sinks": [base.symbol_id],
+                            "priority": 2,
+                        },
+                        status=UnitStatus.pending,
+                        reason=f"prefilter retained (reach): {entry_sym} reaches sink {base.path_or_pattern}",
+                        dep_files=dep_files,
+                    )
+                    events_spec.append({
+                        "event_type": "node_born",
+                        "state": "exploring",
+                        "badge": "逆向命中",
+                        "src_symbol": entry_sym,
+                        "dst_symbol": full_chain[1] if len(full_chain) > 1 else base.symbol_id,
+                        "detail": {"unit_id": uid, "verdict": "reach", "sink": base.symbol_id, "detail": unit.reason},
+                    })
+                units.append(unit)
+        else:
+            # No indexed entry reached this sink: exclude only if compile-time constant, else keep conservatively
+            full_chain = [start_caller, base.symbol_id] if start_caller != base.symbol_id else [base.symbol_id]
+            dep_files = _collect_dep_files(set(full_chain), symbols_by_id, extra_config_paths)
+            if base.path and base.path not in dep_files:
+                dep_files = sorted([*dep_files, base.path])
+            uid = _unit_id(skill.id, base.id)
+            if exclude_const and base.all_args_constant:
+                unit = AuditUnit(
+                    id=uid,
+                    unit_mode=UnitMode.sink,
+                    target_id=base.id,
+                    skill_id=skill.id,
+                    applicable=False,
+                    prefilter={
+                        "verdict": "no_reach_closed",
+                        "entry_symbol": start_caller,
+                        "sink_symbol": base.symbol_id,
+                        "sink_caller": base.caller_symbol,
+                        "sink_pattern": base.path_or_pattern,
+                        "all_args_constant": True,
+                        "chain": full_chain,
+                        "sinks": [base.symbol_id],
+                        "priority": 0,
+                    },
+                    status=UnitStatus.not_applicable,
+                    reason=f"prefilter excluded (no_reach_closed): all arguments to {base.path_or_pattern} are compile-time constants",
+                    dep_files=dep_files,
+                )
+                events_spec.append({
+                    "event_type": "pruned",
+                    "state": "pruned",
+                    "badge": "常量排除",
+                    "src_symbol": start_caller,
+                    "dst_symbol": base.symbol_id,
+                    "detail": {"unit_id": uid, "verdict": "no_reach_closed", "detail": unit.reason},
+                })
+            else:
+                unit = AuditUnit(
+                    id=uid,
+                    unit_mode=UnitMode.sink,
+                    target_id=base.id,
+                    skill_id=skill.id,
+                    applicable=True,
+                    prefilter={
+                        "verdict": "no_reach_open",
+                        "entry_symbol": start_caller,
+                        "sink_symbol": base.symbol_id,
+                        "sink_caller": base.caller_symbol,
+                        "sink_pattern": base.path_or_pattern,
+                        "all_args_constant": False,
+                        "chain": full_chain,
+                        "sinks": [base.symbol_id],
+                        "priority": 1,
+                    },
+                    status=UnitStatus.pending,
+                    reason=f"prefilter retained (no_reach_open): non-constant sink {base.path_or_pattern} has no indexed entry",
+                    dep_files=dep_files,
+                )
+                events_spec.append({
+                    "event_type": "node_born",
+                    "state": "exploring",
+                    "badge": "独立Sink保留",
+                    "src_symbol": start_caller,
+                    "dst_symbol": base.symbol_id,
+                    "detail": {"unit_id": uid, "verdict": "no_reach_open", "detail": unit.reason},
+                })
+            units.append(unit)
+
+    return units, events_spec
+
+
+# ---------------------------------------------------------------- mode C: config (global aspect/dep/config)
+
+def _prefilter_config_skill(
+    store: BlackboardStore,
+    skill: SkillSpec,
+    symbols_by_id: dict[str, SymbolRecord],
+) -> tuple[list[AuditUnit], list[dict[str, Any]]]:
+    extra = skill.prefilter.model_extra or {}
+    config_patterns = list(skill.prefilter.config_patterns)
+    dep_patterns = list(extra.get("dep_patterns", []))
+    filter_categories = set(extra.get("filter_categories", []))
+    key_patterns = list(extra.get("config_keys", []))
+
+    matched_targets: list[TargetSymbol] = []
+    seen_target_ids: set[str] = set()
+
+    # 1. Check indexed global security controls (q_filters)
+    for ctrl in q_filters(store):
+        if not ctrl.enabled:
+            continue
+        if filter_categories and ctrl.protocol_or_category in filter_categories:
+            matched_targets.append(ctrl)
+            seen_target_ids.add(ctrl.id)
+        elif config_patterns and any(
+            fnmatchcase(ctrl.symbol_id, p) or fnmatchcase(ctrl.protocol_or_category, p) or p in ctrl.symbol_id
+            for p in config_patterns
+        ):
+            matched_targets.append(ctrl)
+            seen_target_ids.add(ctrl.id)
+
+    # 2. Check dependencies (q_deps) and config keys (q_config)
+    synthetic_targets: list[TargetSymbol] = []
+    all_deps = q_deps(store)
+    for dep in all_deps:
+        if any(p in dep.signature or fnmatchcase(dep.signature, p) for p in (*dep_patterns, *config_patterns)):
+            tid = f"config:{dep.id}@{skill.id}"
+            if tid not in seen_target_ids:
+                seen_target_ids.add(tid)
+                synthetic_targets.append(TargetSymbol(
+                    id=tid, symbol_id=dep.id, target_kind=UnitMode.config,
+                    protocol_or_category="dep", path_or_pattern=dep.signature, source="prefilter",
+                ))
+
+    all_configs = q_config(store)
+    for cfg in all_configs:
+        matched_key = any(p in cfg.signature or fnmatchcase(cfg.signature, p) for p in key_patterns)
+        matched_file = bool(cfg.path and config_patterns and path_matches(cfg.path, config_patterns))
+        if matched_key or matched_file:
+            tid = f"config:{cfg.id}@{skill.id}"
+            if tid not in seen_target_ids:
+                seen_target_ids.add(tid)
+                synthetic_targets.append(TargetSymbol(
+                    id=tid, symbol_id=cfg.id, target_kind=UnitMode.config,
+                    protocol_or_category="config", path_or_pattern=cfg.signature, source="prefilter",
+                ))
+
+    if synthetic_targets:
+        store.upsert_targets(synthetic_targets)
+        matched_targets.extend(synthetic_targets)
+
+    units: list[AuditUnit] = []
+    events_spec: list[dict[str, Any]] = []
+
+    if matched_targets:
+        for target in matched_targets:
+            uid = _unit_id(skill.id, target.id)
+            dep_files = _collect_dep_files({target.symbol_id}, symbols_by_id)
+            unit = AuditUnit(
+                id=uid,
+                unit_mode=UnitMode.config,
+                target_id=target.id,
+                skill_id=skill.id,
+                applicable=True,
+                prefilter={
+                    "verdict": "reach",
+                    "target_symbol": target.symbol_id,
+                    "chain": [target.symbol_id],
+                    "priority": 2,
+                },
+                status=UnitStatus.pending,
+                reason=f"prefilter retained (reach): matched global config/component {target.symbol_id}",
+                dep_files=dep_files,
+            )
+            units.append(unit)
+            events_spec.append({
+                "event_type": "node_born",
+                "state": "exploring",
+                "badge": "全局配置命中",
+                "src_symbol": target.symbol_id,
+                "dst_symbol": None,
+                "detail": {"unit_id": uid, "verdict": "reach", "detail": unit.reason},
+            })
+    else:
+        absent_target = TargetSymbol(
+            id=f"config:{skill.id}@absent",
+            symbol_id=f"config:{skill.id}",
+            target_kind=UnitMode.config,
+            protocol_or_category="absent",
+            path_or_pattern=",".join([*dep_patterns, *config_patterns, *sorted(filter_categories)]),
+            source="prefilter",
+        )
+        store.upsert_targets([absent_target])
+        uid = _unit_id(skill.id, absent_target.id)
+        unit = AuditUnit(
+            id=uid,
+            unit_mode=UnitMode.config,
+            target_id=absent_target.id,
+            skill_id=skill.id,
+            applicable=False,
+            prefilter={"verdict": "no_reach_closed", "chain": [], "priority": 0},
+            status=UnitStatus.not_applicable,
+            reason=f"prefilter excluded (no_reach_closed): target framework/component absent for skill '{skill.id}'",
+            dep_files=[],
+        )
+        units.append(unit)
+        events_spec.append({
+            "event_type": "pruned",
+            "state": "pruned",
+            "badge": "组件未引入",
+            "src_symbol": absent_target.symbol_id,
+            "dst_symbol": None,
+            "detail": {"unit_id": uid, "verdict": "no_reach_closed", "detail": unit.reason},
+        })
+
+    return units, events_spec
+
+
+# ---------------------------------------------------------------- public API
+
+def generate_and_prefilter_units(
+    store: BlackboardStore,
+    run_id: str,
+    skills: list[SkillSpec],
+    closure_depth: int = 12,
+) -> list[AuditUnit]:
+    """Generate AuditUnits for all skills using deterministic entry/sink/config prefiltering."""
+    store.get_run(run_id)
+    symbols_by_id = {s.id: s for s in store.list_symbols()}
+    edges = store.list_edges()
+    fwd_all, _ = _build_adj(edges, _GRAPH_EDGES)
+    _, bwd_calls = _build_adj(edges, _CALL_EDGES)
+    field_types = _load_field_types(store)
+    conventions = _conventions_map(store)
+
+    all_units: list[AuditUnit] = []
+    seq = _next_event_seq(store, run_id)
+    now = _now_iso()
+
+    for skill in skills:
+        if skill.unit_mode == UnitMode.entry:
+            units, ev_specs = _prefilter_entry_skill(
+                store, skill, closure_depth, symbols_by_id, fwd_all, field_types, conventions,
+            )
+        elif skill.unit_mode == UnitMode.sink:
+            units, ev_specs = _prefilter_sink_skill(
+                store, skill, closure_depth, symbols_by_id, bwd_calls,
+            )
+        else:
+            units, ev_specs = _prefilter_config_skill(store, skill, symbols_by_id)
+
+        with store.transaction():
+            for unit, ev in zip(units, ev_specs):
+                store.upsert_unit(unit)
+                store.insert_explore_event(ExploreEvent(
+                    run_id=run_id,
+                    seq=seq,
+                    stage="prefilter",
+                    event_type=ev["event_type"],
+                    agent_role="prefilter",
+                    skill_id=skill.id,
+                    src_symbol=ev["src_symbol"],
+                    dst_symbol=ev["dst_symbol"],
+                    state=ev["state"],
+                    badge=ev["badge"],
+                    detail=ev["detail"],
+                    created_at=now,
+                ))
+                seq += 1
+        all_units.extend(units)
+
+    return all_units
+
+
+def include_excluded_unit(
+    store: BlackboardStore,
+    run_id: str,
+    unit_id: str,
+    *,
+    reason: str = "force-included by user",
+) -> AuditUnit:
+    """Re-admit a prefilter-excluded (`not_applicable`) unit back into the pending analysis queue."""
+    store.get_run(run_id)
+    unit = store.get_unit(unit_id)
+    updated_prefilter = dict(unit.prefilter)
+    updated_prefilter["force_included"] = True
+    updated = unit.model_copy(update={
+        "applicable": True,
+        "status": UnitStatus.pending,
+        "conclusion": None,
+        "reason": reason,
+        "prefilter": updated_prefilter,
+    })
+    src_sym = str(updated_prefilter.get("entry_symbol") or updated_prefilter.get("target_symbol") or "")
+    dst_sym = updated_prefilter.get("sink_symbol")
+    with store.transaction():
+        store.upsert_unit(updated)
+        store.insert_explore_event(ExploreEvent(
+            run_id=run_id,
+            seq=_next_event_seq(store, run_id),
+            stage="prefilter",
+            event_type="node_born",
+            agent_role="human",
+            skill_id=updated.skill_id,
+            src_symbol=src_sym or None,
+            dst_symbol=str(dst_sym) if dst_sym else None,
+            state="exploring",
+            badge="强制纳入",
+            detail={"unit_id": updated.id, "force_included": True, "detail": reason},
+            created_at=_now_iso(),
+        ))
+    return updated

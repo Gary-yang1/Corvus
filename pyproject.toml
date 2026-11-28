@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "corvus"
+version = "0.5.0"
+description = "Multi-agent, evidence-checked Java code security audit with an SQLite blackboard"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+    "typer>=0.12",
+    "rich>=13.7",
+    "tree-sitter>=0.23",
+    "tree-sitter-java>=0.23",
+    "lxml>=5.0",
+    "mcp>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "fastapi>=0.115", "uvicorn>=0.30"]
+
+[project.scripts]
+corvus = "corvus.cli:app"
+corvus-mcp = "corvus.mcp_broker:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+corvus = ["web/assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

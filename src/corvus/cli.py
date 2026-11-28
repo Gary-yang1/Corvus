@@ -1,0 +1,873 @@
+"""`corvus` command line: thin typer/rich wiring over the blackboard modules (docs/cli-and-config.md).
+
+Workspace layout written by `init`::
+
+    <workspace>/                      default ./.corvus
+      current                         name of the active run directory
+      run_001/
+        corvus.yaml  run.db  src/ (read-only snapshot)  skills/ (frozen SKILL.md)
+        reports/report-rNNNN.md|json  reports/graph-rNNNN.html  toolcalls/
+
+Every command resolves the run directory from `--workspace` (a run dir, or a workspace holding
+`current`), falling back to the current directory and then `./.corvus/current`.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import typer
+from rich.console import Console
+from rich.markup import escape
+from rich.progress import BarColumn, Progress, TextColumn
+from rich.table import Table
+
+from . import __version__
+from .agents import AgentRequest, MockAgentAdapter, make_adapter
+from .config import (ArtifactConfig, CorvusConfig, apply_jdk_choice, default_config, detect_jdk_version,
+                     discover_local_jdks, load_config, normalize_jdk_home, resolve_jdk, save_config)
+from .models import AuditRun, Convention, Project, RunStatus, UnitStatus
+from .store import BlackboardStore
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+BUILTIN_SKILLS = PROJECT_ROOT / "skills"
+FIXTURES = PROJECT_ROOT / "fixtures"
+DEFAULT_WORKSPACE = Path(".corvus")
+
+app = typer.Typer(help="corvus — evidence-checked multi-agent Java security audit", no_args_is_help=True,
+                  add_completion=False)
+skills_app = typer.Typer(help="Audit skills (skills/*/SKILL.md)", no_args_is_help=True)
+tools_app = typer.Typer(help="External tool health", no_args_is_help=True)
+app.add_typer(skills_app, name="skills")
+app.add_typer(tools_app, name="tools")
+
+console = Console(width=140)
+WorkspaceOpt = typer.Option(None, "--workspace", "-w", help="Run directory or workspace holding `current`")
+
+
+# ---------------------------------------------------------------- workspace helpers
+
+def _fail(message: str, code: int = 1):
+    console.print(f"[red]✗ {message}[/red]", soft_wrap=True)
+    raise typer.Exit(code)
+
+
+def resolve_run_dir(workspace: Path | None) -> Path:
+    candidates = [workspace] if workspace else [Path.cwd(), DEFAULT_WORKSPACE]
+    for base in candidates:
+        base = Path(base)
+        if (base / "run.db").is_file():
+            return base.resolve()
+        if (base / "current").is_file():
+            run_dir = base / (base / "current").read_text(encoding="utf-8").strip()
+            if (run_dir / "run.db").is_file():
+                return run_dir.resolve()
+    _fail(f"no corvus run found (looked in {', '.join(str(c) for c in candidates)}); run `corvus init` first")
+
+
+class Workspace:
+    """Opened run directory: store + run id + config + snapshot root."""
+
+    def __init__(self, run_dir: Path):
+        self.run_dir = run_dir
+        self.src = run_dir / "src"
+        self.config: CorvusConfig = load_config(run_dir / "corvus.yaml")
+        self.store = BlackboardStore(run_dir / "run.db")
+        self.run_id = run_dir.name
+        self.reports_dir = run_dir / "reports"        # incremental baselines look for exported reports here
+
+    def __enter__(self) -> "Workspace":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.store.close()
+
+    def skills(self):
+        from .review import load_skills
+        return load_skills(self.store, self.run_id)
+
+    def broker(self, store: BlackboardStore | None = None):
+        from .mcp_broker import ToolBroker, default_adapters
+        from .tools import RunContext
+        max_calls = int(self.config.tools.get("per_attempt", {}).get("max_calls", 60))
+        return ToolBroker(RunContext(store or self.store, self.run_id, self.src, self.run_dir),
+                          adapters=default_adapters(self.config), max_calls=max_calls)
+
+
+def _open(workspace: Path | None) -> Workspace:
+    return Workspace(resolve_run_dir(workspace))
+
+
+def _skills_source(custom_dir: str | None = None, enabled: list[str] | None = None):
+    from .skills import discover_skills
+    return discover_skills(BUILTIN_SKILLS, Path(custom_dir) if custom_dir else None, enabled=enabled)
+
+
+def _next_run_dir(workspace: Path) -> Path:
+    nums = [int(p.name.split("_")[1]) for p in workspace.glob("run_*") if p.name.split("_")[1].isdigit()]
+    return workspace / f"run_{max(nums, default=0) + 1:03d}"
+
+
+def _json(data: Any) -> str:
+    if hasattr(data, "model_dump"):
+        data = data.model_dump(mode="json")
+    elif isinstance(data, list):
+        data = [d.model_dump(mode="json") if hasattr(d, "model_dump") else d for d in data]
+    return json.dumps(data, ensure_ascii=False, indent=2, default=str)
+
+
+# ---------------------------------------------------------------- skills
+
+@skills_app.command("list")
+def skills_list(custom_dir: Optional[Path] = typer.Option(None, help="Extra custom SKILL.md directory")):
+    """List available audit skills."""
+    table = Table("id", "version", "unit_mode", "severity", "steps", "references", title="corvus skills")
+    for s in _skills_source(str(custom_dir) if custom_dir else None).values():
+        table.add_row(s.id, s.version, str(s.unit_mode), s.severity_default, str(len(s.required_steps)),
+                      ", ".join(s.references) or "-")
+    console.print(table)
+
+
+@skills_app.command("show")
+def skills_show(skill_id: str, custom_dir: Optional[Path] = typer.Option(None)):
+    """Show one skill: steps, criteria and references."""
+    skills = _skills_source(str(custom_dir) if custom_dir else None)
+    if skill_id not in skills:
+        _fail(f"unknown skill {skill_id} (available: {', '.join(skills)})")
+    s = skills[skill_id]
+    console.print(f"[bold]{s.id}@{s.version}[/bold] · {s.title} · unit_mode={s.unit_mode} · {s.skill_path}")
+    table = Table("step", "title", "ask", "accepts")
+    for st in s.required_steps:
+        table.add_row(st.id, st.title, st.ask, ", ".join(st.accepts))
+    console.print(table)
+    console.print(f"[green]确认条件[/green] {s.confirm_when}\n[yellow]排除条件[/yellow] {s.dismiss_when}")
+    console.print("references: " + (", ".join(s.references) or "-"))
+
+
+# ---------------------------------------------------------------- init
+
+@app.command()
+def init(
+    repo: Path = typer.Argument(..., exists=True, file_okay=False, help="Source repository to audit"),
+    commit: Optional[str] = typer.Option(None, help="Git ref to archive (git work trees only)"),
+    skills: Optional[list[str]] = typer.Option(None, "--skills", help="Skill ids (repeatable); default all"),
+    artifacts: Optional[list[Path]] = typer.Option(None, "--artifact", "-a", exists=True, dir_okay=False,
+                                                   help="JAR/WAR artifact to freeze (first=app, rest=dependency)"),
+    jdk: Optional[str] = typer.Option(None, "--jdk", help="Target JDK home path, named profile, or version (e.g. 8, 17, /path/to/jdk)"),
+    base: Optional[str] = typer.Option(None, help="Baseline run dir (or 'latest') for incremental audit"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Workspace dir (default ./.corvus)"),
+    custom_dir: Optional[Path] = typer.Option(None, help="Custom SKILL.md directory"),
+):
+    """Freeze snapshot, load skills, build index, prefilter, write corvus.yaml."""
+    from .artifacts import register_artifact
+    from .indexer.query import build_index
+    from .prefilter import generate_and_prefilter_units
+    from .snapshot import freeze_skills_snapshot, freeze_source_snapshot
+    from .tools import DecompilerAdapter, RunContext
+
+    ws = Path(workspace or DEFAULT_WORKSPACE)
+    ws.mkdir(parents=True, exist_ok=True)
+    base_dir = None
+    if base:
+        base_dir = resolve_run_dir(ws) if base == "latest" else resolve_run_dir(Path(base))
+    run_dir = _next_run_dir(ws)
+    run_id = run_dir.name
+    selected = list(_skills_source(str(custom_dir) if custom_dir else None, enabled=skills or None).values())
+
+    cfg = default_config(repo=str(repo.resolve()), commit=commit or "", skills=[f"{s.id}@{s.version}" for s in selected],
+                         base_run=str(base_dir) if base_dir else None, jdk=jdk)
+    if custom_dir:
+        cfg.skills.custom_dir = str(custom_dir)
+    if artifacts:
+        cfg.artifacts = [
+            ArtifactConfig(path=str(p.resolve()), role="app" if idx == 0 else "dependency", in_scope=True)
+            for idx, p in enumerate(artifacts)
+        ]
+    run_dir.mkdir(parents=True)
+    save_config(cfg, run_dir / "corvus.yaml")
+
+    manifest, files = freeze_source_snapshot(repo, run_dir / "src", commit=commit,
+                                             include=cfg.source.scope.get("include"),
+                                             exclude=cfg.source.scope.get("exclude"))
+    lock = freeze_skills_snapshot(selected, run_dir / "skills")
+    frozen = list(_frozen_skills(lock).values())
+
+    resolved_jdk = resolve_jdk(cfg)
+    registered_artifacts = []
+    decompile_note = ""
+    with BlackboardStore(run_dir / "run.db") as store:
+        store.init_schema()
+        project_id = f"P-{repo.resolve().name}"
+        store.create_project(Project(id=project_id, repo_identity=str(repo.resolve()),
+                                     created_at=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        store.create_run(AuditRun(id=run_id, project_id=project_id, base_run_id=base_dir.name if base_dir else None,
+                                  commit_oid=commit or "", manifest_sha256=manifest, skills_lock=lock,
+                                  agents={k: v.model_dump() for k, v in cfg.agents.items()}, budget=dict(cfg.budget)))
+        store.upsert_files(files)
+        for idx, jar in enumerate(artifacts or []):
+            role = "app" if idx == 0 else "dependency"
+            art = register_artifact(store, run_id, jar, run_dir / "artifacts", role=role,
+                                    in_scope=True, src_root=run_dir / "src" if role == "app" else None,
+                                    javap=resolved_jdk.javap)
+            registered_artifacts.append(art)
+        if registered_artifacts:
+            prep = DecompilerAdapter.from_config(cfg).prepare(RunContext(store, run_id, run_dir / "src", run_dir))
+            decompile_note = prep.detail
+        summary = build_index(store, run_id, run_dir / "src")
+        units = generate_and_prefilter_units(store, run_id, frozen, closure_depth=cfg.prefilter.closure_depth)
+        inherited = None
+        if base_dir:
+            from .incremental import apply_incremental_inheritance
+            try:
+                with BlackboardStore(base_dir / "run.db") as base_store:
+                    inherited = apply_incremental_inheritance(store, run_id, base_store, base_dir.name, frozen,
+                                                              cur_config=cfg)
+            except ValueError as exc:
+                failed = exc
+            else:
+                failed = None
+    if base_dir and failed is not None:
+        shutil.rmtree(run_dir)
+        _fail(f"incremental init against {base_dir.name} refused: {failed} (export its report first)")
+    (ws / "current").write_text(run_id, encoding="utf-8")
+
+    retained = sum(1 for u in units if u.applicable and u.status != UnitStatus.not_applicable)
+    console.print(f"[green]✓[/green] {run_id} initialised at {run_dir}", soft_wrap=True)
+    console.print(f"  snapshot: {len(files)} files · manifest {manifest[:12]}")
+    console.print(f"  skills: {', '.join(f'{s.id}@{s.version}' for s in frozen)}")
+    if jdk or resolved_jdk.home is not None:
+        jdk_ver = detect_jdk_version(resolved_jdk.java, home=resolved_jdk.home) or resolved_jdk.version or "unknown"
+        console.print(f"  jdk: {jdk_ver} · {resolved_jdk.home or resolved_jdk.java} ({resolved_jdk.source})")
+    if registered_artifacts:
+        console.print(f"  artifacts: {len(registered_artifacts)} registered · {decompile_note}")
+    console.print(f"  index: {summary.symbols} symbols · {summary.edges} edges · {summary.targets} targets")
+    console.print(f"  prefilter: {len(units)} units · {retained} retained · {len(units) - retained} excluded")
+    if inherited is not None:
+        console.print(f"  incremental: base {base_dir.name} · {_json(inherited)[:400]}")
+    console.print("next: corvus plan → corvus conventions --confirm-all → corvus run")
+
+
+def _frozen_skills(lock: dict):
+    from .skills import parse_skill_file
+    return {sid: parse_skill_file(Path(entry["skill_path"])) for sid, entry in lock.items()}
+
+
+# ---------------------------------------------------------------- plan / units
+
+@app.command()
+def plan(workspace: Optional[Path] = WorkspaceOpt):
+    """Per-role token p50/p90 and cost estimate."""
+    from .planner import build_plan, format_plan_table
+    with _open(workspace) as ws:
+        estimate = build_plan(ws.store, ws.run_id, ws.config, list(ws.skills().values()),
+                              hot_threshold=ws.config.summaries.hot_threshold)
+        console.print(format_plan_table(estimate))
+
+
+@app.command()
+def units(
+    skill: Optional[str] = typer.Option(None, "--skill"),
+    status: Optional[str] = typer.Option(None, "--status"),
+    include_excluded: Optional[str] = typer.Option(None, "--include-excluded", metavar="UNIT_ID",
+                                                   help="Put a prefilter-excluded unit back into the queue"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """List units with their prefilter verdict."""
+    from .prefilter import include_excluded_unit
+    with _open(workspace) as ws:
+        if include_excluded:
+            unit = include_excluded_unit(ws.store, ws.run_id, include_excluded)
+            console.print(f"[green]✓[/green] {unit.id} re-admitted ({unit.status})")
+            return
+        table = Table("unit", "skill", "mode", "status", "verdict", "entry / target", "reason", title=ws.run_id)
+        table.columns[0].no_wrap = True
+        for u in ws.store.list_units(skill_id=skill, status=status):
+            table.add_row(u.id, u.skill_id, str(u.unit_mode), str(u.status) + (f"/{u.conclusion}" if u.conclusion else ""),
+                          str(u.prefilter.get("verdict", "")), _label(u.prefilter.get("entry_symbol", u.target_id)),
+                          u.reason[:70])
+        console.print(table)
+
+
+def _label(symbol: str) -> str:
+    from .review import symbol_label
+    return symbol_label(str(symbol))
+
+
+# ---------------------------------------------------------------- recon / conventions
+
+@app.command()
+def recon(
+    adapter: str = typer.Option("mock", help="mock | claude"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Run the Recon agent: convention candidates + references to mount."""
+    with _open(workspace) as ws:
+        sched = _scheduler(ws, adapter, "mock", challenge=False)
+        out = sched.run_recon()
+        console.print(f"[green]✓[/green] recon: {len(out.conventions)} convention candidate(s); "
+                      f"run status {ws.store.get_run(ws.run_id).status}")
+        _print_conventions(ws)
+
+
+@app.command()
+def conventions(
+    set_: Optional[list[str]] = typer.Option(None, "--set", help="key=value, recorded as a user convention"),
+    confirm_all: bool = typer.Option(False, "--confirm-all", help="Confirm every proposed convention"),
+    accept_inherited: bool = typer.Option(False, "--accept-inherited", help="Confirm unchanged inherited conventions"),
+    refs: Optional[list[str]] = typer.Option(None, "--ref", help="skill_id:references/x.md to mount"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Review / confirm project conventions and active references; moves the run to `ready`."""
+    with _open(workspace) as ws:
+        store = ws.store
+        active = [r.split(":", 1)[1] for r in refs or []]
+        for item in set_ or []:
+            key, _, value = item.partition("=")
+            if not key or not value:
+                _fail(f"--set expects key=value, got {item!r}")
+            store.upsert_convention(Convention(key=key.strip(), value=value.strip(), source="user",
+                                               status="proposed", active_refs=active))
+        if accept_inherited:
+            from .incremental import accept_inherited_conventions
+            accepted = accept_inherited_conventions(store, ws.run_id)
+            console.print(f"accepted {len(accepted)} inherited convention(s)")
+        if confirm_all:
+            for conv in store.list_conventions(status="proposed"):
+                store.upsert_convention(conv.model_copy(update={
+                    "status": "confirmed", "active_refs": list(dict.fromkeys([*conv.active_refs, *active]))}))
+        confirmed = {c.key for c in store.list_conventions(status="confirmed")}
+        missing = sorted({k for s in ws.skills().values() for k in s.requires_conventions} - confirmed)
+        if confirm_all or accept_inherited:
+            status = RunStatus.recon_pending if missing else RunStatus.ready
+            store.update_run_status(ws.run_id, status)
+        _print_conventions(ws)
+        if missing:
+            console.print(f"[yellow]⚠ required conventions still unconfirmed: {', '.join(missing)}[/yellow] "
+                          "(use --set key=value --confirm-all)")
+        console.print(f"run status: {store.get_run(ws.run_id).status}")
+
+
+def _print_conventions(ws: Workspace) -> None:
+    table = Table("key", "value", "source", "status", "active references", title="conventions")
+    for c in ws.store.list_conventions():
+        table.add_row(c.key, c.value, c.source, c.status, ", ".join(c.active_refs) or "-")
+    console.print(table)
+
+
+# ---------------------------------------------------------------- summaries
+
+@app.command()
+def summaries(
+    hot: bool = typer.Option(False, "--hot", help="Show hot-method candidates (inverse topological order)"),
+    superseded: bool = typer.Option(False, "--superseded", help="Include superseded / disputed summaries"),
+    invalidate: Optional[str] = typer.Option(None, "--invalidate", metavar="SUM_ID"),
+    reason: str = typer.Option("manual invalidation", "--reason"),
+    actor: str = typer.Option("cli", "--actor"),
+    force: bool = typer.Option(False, "--force", help="Skip the large-impact confirmation threshold"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Method summaries, reuse counts and cascading invalidation."""
+    from .summaries import find_hot_methods_topo, invalidate_summary
+    with _open(workspace) as ws:
+        if invalidate:
+            rep = invalidate_summary(ws.store, ws.run_id, invalidate, reason, actor, force=force,
+                                     confirm_over=ws.config.summaries.invalidation_confirm_over)
+            if rep.needs_confirm:
+                console.print(f"[yellow]⚠ {len(rep.affected_units)} units affected (> threshold); "
+                              "re-run with --force to execute[/yellow]")
+            else:
+                console.print(f"[green]✓[/green] {invalidate} superseded · {len(rep.affected_units)} unit(s), "
+                              f"{len(rep.affected_hypotheses)} hypothesis(es) stale, "
+                              f"{len(rep.reenqueued_tasks)} task(s) re-enqueued")
+            return
+        if hot:
+            table = Table("skill", "order", "symbol", title="hot methods (bottom-up)")
+            for skill in ws.skills().values():
+                for i, sym in enumerate(find_hot_methods_topo(ws.store, ws.run_id, skill.id,
+                                                              hot_threshold=ws.config.summaries.hot_threshold), 1):
+                    table.add_row(skill.id, str(i), sym)
+            console.print(table)
+        uses: dict[str, int] = {}
+        for use in ws.store.list_summary_uses():
+            uses[use.summary_id] = uses.get(use.summary_id, 0) + 1
+        table = Table("summary", "skill", "symbol", "status", "uses", "facts", title="method summaries")
+        for s in ws.store.list_summaries():
+            if s.status != "valid" and not superseded:
+                continue
+            table.add_row(s.id, s.skill_id, _label(s.symbol_id), s.status, str(uses.get(s.id, 0)),
+                          json.dumps(s.facts, ensure_ascii=False)[:60])
+        console.print(table)
+
+
+# ---------------------------------------------------------------- run
+
+def _demo_mock() -> MockAgentAdapter:
+    """Zero-cost demo agent for `--adapter mock`.
+
+    Analyze quotes the snapshot source along the unit's prefilter chain (verified by the real
+    validator like any agent output) and proposes one hypothesis per fully reachable unit; units
+    whose closure is open (`no_reach_open`) report an out-of-scope Gap instead. Summarize quotes the
+    hot method. This exercises the whole pipeline; it is NOT a security analysis.
+    """
+    def evidence(store: BlackboardStore, src: Path, symbols: list[str]) -> list[dict]:
+        out = []
+        for sid in dict.fromkeys(symbols):
+            sym = store.get_symbol(sid)
+            if sym is None or not sym.path or not sym.start_line or not sym.end_line:
+                continue
+            if sym.end_line - sym.start_line >= 80:
+                continue
+            lines = (src / sym.path).read_text(encoding="utf-8").splitlines()[sym.start_line - 1:sym.end_line]
+            out.append({"key": f"e{len(out) + 1}", "kind": "code", "path": sym.path, "start_line": sym.start_line,
+                        "end_line": sym.end_line, "quote": "\n".join(lines), "role": "path",
+                        "observation": f"mock demo: source of {sid}"})
+        return out
+
+    def analyze(req: AgentRequest) -> dict:
+        ctx = req.context
+        with BlackboardStore(Path(req.run_dir) / "run.db") as store:
+            unit = store.get_unit(ctx["unit_id"])
+            chain = [s for s in unit.prefilter.get("chain", []) if isinstance(s, str)]
+            evs = evidence(store, Path(req.run_dir) / "src", chain)
+            cited = [s.id for s in store.list_summaries(skill_id=ctx["skill_id"], status="valid") if s.symbol_id in chain]
+        keys = [e["key"] for e in evs]
+        steps = {sid: {"answer": "mock demo answer", "evidence": keys, "summaries": cited} for sid in ctx["step_ids"]}
+        if not evs:
+            return {"steps": {}, "conclusion": "incomplete", "evidence": [], "hypotheses": [],
+                    "gaps": [{"key": "g1", "step": ctx["step_ids"][0], "type": "out_of_scope",
+                              "need": f"no snapshot source for {unit.target_id}"}]}
+        sink = unit.prefilter.get("sink_caller") or chain[-1]
+        hyp = {"chain": chain, "sink": sink, "missing_control": "mock demo: control not verified",
+               "claim": f"mock demo hypothesis for {_label(chain[0])} → {_label(sink)}",
+               "stances": {k: "support" for k in keys}, "confidence": "medium"}
+        if unit.prefilter.get("verdict") == "no_reach_open":
+            # suspected path whose implementation lies outside the snapshot: hypothesis stays gap-blocked
+            first = ctx["step_ids"][0]
+            steps[first] = {"answer": "implementation outside the snapshot", "gap": "g1"}
+            return {"steps": steps, "conclusion": "incomplete", "evidence": evs, "hypotheses": [hyp],
+                    "gaps": [{"key": "g1", "step": first, "type": "out_of_scope", "need": f"implementation of {sink}"}]}
+        return {"steps": steps, "conclusion": "has_hypothesis", "evidence": evs, "gaps": [], "hypotheses": [hyp]}
+
+    def summarize(req: AgentRequest) -> dict:
+        with BlackboardStore(Path(req.run_dir) / "run.db") as store:
+            evs = evidence(store, Path(req.run_dir) / "src", [req.context["symbol_id"]])
+        return {"facts": {"control_status": "unknown"}, "taint_flows": [], "evidence": evs, "uses": []}
+
+    class DemoMock(MockAgentAdapter):
+        def run(self, request: AgentRequest):
+            handler = {"analyze": analyze, "summarize": summarize}.get(request.role)
+            if handler and not self.script[request.role]:
+                self.add(request.role, handler)
+            return super().run(request)
+
+    return DemoMock()
+
+
+def _agent(name: str):
+    return _demo_mock() if name == "mock" else make_adapter(name)
+
+
+def _scheduler(ws: Workspace, adapter: str, challenge_adapter: str, *, challenge: bool = True):
+    from .challenge import make_challenge_handler, make_ranker_handler
+    from .scheduler import BlackboardScheduler
+    from .summaries import make_summary_handler
+
+    main = _agent(adapter)
+    adapters = {"default": main, "challenge": _agent(challenge_adapter)}
+    skills = ws.skills()
+    cfg = ws.config
+    ranker = make_ranker_handler(skills, ws.src) if cfg.prefilter.ranker.get("enabled") else None
+    return BlackboardScheduler(
+        ws.store, ws.run_dir, cfg, skills, adapters, ws.broker(), run_id=ws.run_id,
+        summary_handler=make_summary_handler(ws.src, challenge_threshold=cfg.summaries.challenge_threshold)
+        if cfg.summaries.enabled else None,
+        challenge_handler=make_challenge_handler(ws.src, confirm_over=cfg.summaries.invalidation_confirm_over)
+        if challenge else None,
+        ranker_handler=ranker,
+    )
+
+
+@app.command()
+def run(
+    adapter: str = typer.Option("mock", help="mock | claude (analyze/summarize/followup/recon)"),
+    challenge_adapter: str = typer.Option("mock", help="mock | codex (blind challenge)"),
+    accept_plan: bool = typer.Option(False, "--accept-plan", help="Accept an over-budget plan"),
+    resume: bool = typer.Option(False, "--resume", help="Recover stale attempts and continue"),
+    no_challenge: bool = typer.Option(False, "--no-challenge", help="Skip the blind Challenge stage"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Run the multi-agent blackboard scheduler."""
+    from .scheduler import GateBlockedError
+    from .summaries import enqueue_hot_summary_tasks
+    with _open(workspace) as ws:
+        if adapter == "mock":
+            console.print("[dim]mock demo agent: quotes snapshot code along each chain; not a real analysis[/dim]")
+        if ws.config.summaries.enabled:
+            enqueue_hot_summary_tasks(ws.store, ws.run_id, list(ws.skills().values()),
+                                      hot_threshold=ws.config.summaries.hot_threshold,
+                                      closure_depth=ws.config.prefilter.closure_depth)
+        sched = _scheduler(ws, adapter, challenge_adapter, challenge=not no_challenge)
+        if resume:
+            recovered = sched.recover_stale_attempts()
+            console.print(f"resume: {len(recovered)} stale attempt(s) recovered")
+        stop = threading.Event()
+
+        def watch(progress: Progress, bar) -> None:
+            with BlackboardStore(ws.run_dir / "run.db") as watcher:
+                while not stop.is_set():
+                    _update_progress(progress, bar, watcher)
+                    stop.wait(0.2)
+                _update_progress(progress, bar, watcher)
+
+        with Progress(TextColumn("{task.description}"), BarColumn(), TextColumn("{task.completed}/{task.total}"),
+                      console=console, transient=True) as progress:
+            bar = progress.add_task("tasks", total=1)
+            watcher = threading.Thread(target=watch, args=(progress, bar), daemon=True)
+            watcher.start()
+            try:
+                summary = sched.run(accept_plan=accept_plan)
+            except GateBlockedError as exc:
+                summary = exc
+            finally:
+                stop.set()
+                watcher.join()
+        if isinstance(summary, GateBlockedError):
+            _fail(str(summary), code=2)
+        console.print(f"[green]✓[/green] run finished: {_summary_text(summary)}")
+        _print_status(ws)
+
+
+def _summary_text(summary: Any) -> str:
+    data = summary.__dict__ if hasattr(summary, "__dict__") else summary
+    return ", ".join(f"{k}={v}" for k, v in data.items() if not isinstance(v, (list, dict)) or v)
+
+
+def _update_progress(progress: Progress, bar, store: BlackboardStore) -> None:
+    tasks = store.list_tasks()
+    done = sum(1 for t in tasks if t.status in ("succeeded", "failed", "cancelled", "blocked"))
+    running = [t.type for t in tasks if t.status == "running"]
+    progress.update(bar, total=max(1, len(tasks)), completed=done,
+                    description=f"tasks · running: {', '.join(running) or '-'}")
+
+
+# ---------------------------------------------------------------- status / show / review
+
+@app.command()
+def status(workspace: Optional[Path] = WorkspaceOpt):
+    """Coverage, unit status counts, review queue and findings."""
+    with _open(workspace) as ws:
+        _print_status(ws)
+
+
+def _print_status(ws: Workspace) -> None:
+    from .review import get_review_queue, sync_findings
+    store, run = ws.store, ws.store.get_run(ws.run_id)
+    all_units = store.list_units()
+    applicable = [u for u in all_units if u.applicable and u.status != UnitStatus.not_applicable]
+    done = [u for u in applicable if u.status in (UnitStatus.complete, UnitStatus.inherited)]
+    table = Table("skill", "units", "retained", "complete", "partial", "pending", "verified_safe", "has_hypothesis",
+                  title=f"{ws.run_id} · status {run.status}")
+    for sid in sorted({u.skill_id for u in all_units}):
+        us = [u for u in all_units if u.skill_id == sid]
+        count = lambda pred: str(sum(1 for u in us if pred(u)))          # noqa: E731
+        table.add_row(sid, str(len(us)), count(lambda u: u.applicable and u.status != UnitStatus.not_applicable),
+                      count(lambda u: u.status == UnitStatus.complete), count(lambda u: u.status == UnitStatus.partial),
+                      count(lambda u: u.status in (UnitStatus.pending, UnitStatus.in_progress)),
+                      count(lambda u: u.conclusion == "verified_safe"), count(lambda u: u.conclusion == "has_hypothesis"))
+    console.print(table)
+    queue = get_review_queue(store, ws.run_id)
+    findings = sync_findings(store, ws.run_id) if store.list_reviews() else []
+    coverage = len(done) / len(applicable) if applicable else 1.0
+    console.print(f"coverage {coverage:.0%} ({len(done)}/{len(applicable)} retained units complete) · "
+                  f"hypotheses {len(store.list_hypotheses())} · pending review {len(queue)} · "
+                  f"effective findings {len(findings)} · review revision {store.current_revision()}")
+    for f in findings:
+        console.print(escape(f"  ⚑ {f.id} [{f.severity}] {f.title} · {f.impact}"))
+
+
+def _review_item(ws: Workspace, hyp_id: str):
+    from .review import build_review_item
+    run = ws.store.get_run(ws.run_id)
+    try:
+        hyp = ws.store.get_hypothesis(hyp_id)
+    except KeyError:
+        _fail(f"hypothesis not found: {hyp_id}")
+    targets = {t.id: t.symbol_id for t in ws.store.list_targets()}
+    return build_review_item(ws.store, run, hyp, targets=targets, uses=ws.store.list_summary_uses())
+
+
+@app.command()
+def show(hyp_id: str, workspace: Optional[Path] = WorkspaceOpt):
+    """Hypothesis path, multi-agent trail, evidence and verdict history."""
+    from .tui_review import render_item
+    with _open(workspace) as ws:
+        render_item(console, ws.store, _review_item(ws, hyp_id), ws.src)
+
+
+@app.command()
+def review(
+    hyp_id: Optional[str] = typer.Argument(None),
+    confirm: bool = typer.Option(False, "--confirm"),
+    dismiss: bool = typer.Option(False, "--dismiss"),
+    inconclusive: bool = typer.Option(False, "--inconclusive"),
+    reason: Optional[str] = typer.Option(None, "--reason"),
+    need: Optional[str] = typer.Option(None, "--need", help="Missing evidence (for --inconclusive)"),
+    severity: Optional[str] = typer.Option(None, "--severity"),
+    actor: str = typer.Option("cli", "--actor"),
+    interactive: bool = typer.Option(False, "--interactive", "-i", help="Keyboard-driven review loop"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Judge hypotheses (single command) or open the interactive review loop."""
+    from .review import GapBlockedError, ReviewConflict, get_review_queue, submit_review
+    from .tui_review import review_loop
+    with _open(workspace) as ws:
+        verdicts = [v for v, on in (("confirmed", confirm), ("dismissed", dismiss), ("inconclusive", inconclusive)) if on]
+        if interactive:
+            review_loop(console, ws.store, ws.run_id, ws.src, reviewer=actor,
+                        confirm_over=ws.config.summaries.invalidation_confirm_over, start=hyp_id)
+            return
+        if not hyp_id:
+            table = Table("hyp", "score", "skill", "unit status", "path", "claim", title="review queue")
+            for item in get_review_queue(ws.store, ws.run_id):
+                table.add_row(item.hyp.id, f"{item.score:.2f}", item.unit.skill_id, str(item.unit.status),
+                              " → ".join(_label(s) for s in item.path), item.hyp.claim[:60])
+            console.print(table)
+            return
+        if len(verdicts) != 1:
+            _fail("choose exactly one of --confirm / --dismiss / --inconclusive (or --interactive)")
+        text = " · ".join(p for p in (reason, f"need: {need}" if need else None) if p)
+        if not text:
+            _fail("--reason (or --need) is required: reviews are append-only")
+        item = _review_item(ws, hyp_id)
+        prev = item.reviews[-1].id if item.reviews else 0
+        try:
+            rec = submit_review(ws.store, ws.run_id, hyp_id, verdicts[0], text, actor,
+                                expected_prev_review_id=prev, severity=severity)
+        except GapBlockedError as exc:
+            _fail(f"confirmation blocked by gap: {exc}", code=3)
+        except ReviewConflict as exc:
+            _fail(f"concurrent review: {exc}", code=4)
+        console.print(f"[green]✓[/green] {hyp_id} → {verdicts[0]} (review r{rec.id:04d})")
+
+
+# ---------------------------------------------------------------- report / graph
+
+@app.command()
+def report(fmt: str = typer.Option("md", "--format", help="md | json"), workspace: Optional[Path] = WorkspaceOpt):
+    """Export report-rNNNN.md / .json for the current review revision."""
+    from .report import export_report
+    with _open(workspace) as ws:
+        path = export_report(ws.store, ws.run_id, ws.reports_dir, fmt=fmt)
+        console.print(f"[green]✓[/green] report written: {path}", soft_wrap=True)
+
+
+@app.command()
+def graph(workspace: Optional[Path] = WorkspaceOpt):
+    """Export the offline single-file 4-view workbench graph-rNNNN.html."""
+    from .web.exporter import export_graph_html
+    with _open(workspace) as ws:
+        out = ws.reports_dir / f"graph-r{ws.store.current_revision():04d}.html"
+        path = export_graph_html(ws.store, ws.run_id, out)
+        console.print(f"[green]✓[/green] graph written: {path}", soft_wrap=True)
+
+
+# ---------------------------------------------------------------- q / tool
+
+_Q_ARGS = {"symbol": ["symbol"], "callers": ["symbol", "depth"], "callees": ["symbol", "depth"], "impls": ["symbol"],
+           "entries": ["kind"], "sinks": ["category"], "mapper": ["symbol"], "filters": ["category"],
+           "deps": ["pattern"], "config": ["key"]}
+
+
+@app.command()
+def q(op: str = typer.Argument(..., help=" | ".join(_Q_ARGS)), args: Optional[list[str]] = typer.Argument(None),
+      workspace: Optional[Path] = WorkspaceOpt):
+    """Query the built-in index directly (not recorded)."""
+    from .indexer import query
+    if op not in _Q_ARGS:
+        _fail(f"unknown query op {op!r} (choose from {', '.join(_Q_ARGS)})")
+    values = list(args or [])
+    if len(values) > len(_Q_ARGS[op]):
+        _fail(f"q {op} takes at most: {' '.join(_Q_ARGS[op])}")
+    kwargs = {name: int(v) if name == "depth" else v for name, v in zip(_Q_ARGS[op], values)}
+    with _open(workspace) as ws:
+        console.print_json(_json(getattr(query, f"q_{op}")(ws.store, **kwargs)))
+
+
+def _parse_kv(items: list[str]) -> dict[str, Any]:
+    out = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep:
+            _fail(f"tool arguments are key=value, got {item!r}")
+        try:
+            out[key] = json.loads(value)
+        except json.JSONDecodeError:
+            out[key] = value
+    return out
+
+
+@app.command()
+def tool(name_op: str = typer.Argument(..., metavar="NAME.OP"), args: Optional[list[str]] = typer.Argument(None),
+         workspace: Optional[Path] = WorkspaceOpt):
+    """Call a tool through the ToolBroker (same policy as agents; recorded as attempt_ref=human)."""
+    with _open(workspace) as ws:
+        result = ws.broker().invoke(name_op, _parse_kv(args or []), attempt_ref="human")
+        console.print(f"tool_call {result.tool_call_id} · policy {result.policy_decision}"
+                      + (f" · {result.policy_reason}" if result.policy_reason else ""))
+        if result.error:
+            _fail(result.error)
+        console.print(result.text, markup=False, highlight=False)
+
+
+# ---------------------------------------------------------------- eval / serve / doctor
+
+@app.command("eval")
+def eval_cmd(
+    skill: str = typer.Argument("all", help="skill id, comma list, or all"),
+    adapter: str = typer.Option("mock", help="mock | claude | codex"),
+    no_summaries: bool = typer.Option(False, "--no-summaries"),
+    compare: bool = typer.Option(False, "--compare", help="Also run without summaries and report token saving"),
+    fixtures: Path = typer.Option(FIXTURES, help="Fixtures root"),
+    skills_dir: Path = typer.Option(BUILTIN_SKILLS, help="Skills directory"),
+    json_out: Optional[Path] = typer.Option(None, "--json", help="Write the JSON report here"),
+):
+    """Benchmark the skills on the labelled fixtures."""
+    from .evaluator import format_eval_report, report_json, run_evaluation
+    rep = run_evaluation(fixtures, skills_dir, skill_filter=skill, adapter_name=adapter, no_summaries=no_summaries)
+    baseline = None
+    if compare and not no_summaries:
+        baseline = run_evaluation(fixtures, skills_dir, skill_filter=skill, adapter_name=adapter, no_summaries=True)
+    console.print(format_eval_report(rep, baseline=baseline), markup=False, highlight=False)
+    if json_out:
+        json_out.write_text(report_json(rep), encoding="utf-8")
+
+
+@app.command()
+def serve(port: int = typer.Option(8765), workspace: Optional[Path] = WorkspaceOpt):
+    """Start the local live workbench (127.0.0.1)."""
+    run_dir = resolve_run_dir(workspace)
+    try:
+        from .web import server
+    except ImportError as exc:
+        _fail(f"live workbench server is not available: {exc}")
+    server.serve(run_dir=run_dir, port=port)
+
+
+@tools_app.command("jdk")
+def tools_jdk(
+    target: Optional[str] = typer.Argument(None, help="JDK home path, named profile, or version to activate"),
+    add_profile: Optional[list[str]] = typer.Option(None, "--add-profile", metavar="NAME=PATH",
+                                                    help="Register a named JDK profile into corvus.yaml"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Inspect, register, or switch JDK profiles for a run."""
+    cfg_path: Path | None = None
+    if workspace is not None:
+        cfg_path = resolve_run_dir(workspace) / "corvus.yaml"
+    elif (Path.cwd() / "corvus.yaml").is_file():
+        cfg_path = Path.cwd() / "corvus.yaml"
+    elif (DEFAULT_WORKSPACE / "current").is_file():
+        cfg_path = resolve_run_dir(DEFAULT_WORKSPACE) / "corvus.yaml"
+
+    cfg = load_config(cfg_path) if cfg_path is not None else CorvusConfig()
+    dirty = False
+    for item in add_profile or []:
+        name, sep, raw_path = item.partition("=")
+        if not sep or not name.strip() or not raw_path.strip():
+            _fail(f"--add-profile expects NAME=PATH, got {item!r}")
+        cfg.jdk.profiles[name.strip()] = str(normalize_jdk_home(raw_path.strip()))
+        dirty = True
+    if target is not None:
+        try:
+            apply_jdk_choice(cfg, target)
+        except ValueError as exc:
+            _fail(str(exc))
+        dirty = True
+
+    if dirty:
+        if cfg_path is None:
+            _fail("no corvus.yaml found to save JDK config; pass --workspace or run `corvus init` first")
+        save_config(cfg, cfg_path)
+
+    try:
+        resolved = resolve_jdk(cfg)
+    except ValueError as exc:
+        _fail(str(exc))
+
+    java_path = shutil.which(resolved.java)
+    detected = detect_jdk_version(java_path, home=resolved.home) if java_path else None
+    table = Table("field", "value", title="corvus JDK")
+    table.columns[1].overflow = "fold"
+    table.add_row("source", resolved.source)
+    table.add_row("home", str(resolved.home or "(from PATH)"))
+    table.add_row("version", detected or resolved.version or "not detected")
+    table.add_row("java", java_path or f"not found ({resolved.java})")
+    table.add_row("javap", shutil.which(resolved.javap) or f"not found ({resolved.javap})")
+    console.print(table)
+
+    if cfg.jdk.profiles:
+        ptab = Table("profile", "home", "active", title="configured jdk.profiles")
+        ptab.columns[1].overflow = "fold"
+        for name, home in sorted(cfg.jdk.profiles.items()):
+            ptab.add_row(name, home, "✓" if cfg.jdk.active == name else "")
+        console.print(ptab)
+
+    discovered = discover_local_jdks()
+    if discovered:
+        dtab = Table("name", "home", title="discovered local JDKs")
+        dtab.columns[1].overflow = "fold"
+        for name, home in discovered.items():
+            dtab.add_row(name, str(home))
+        console.print(dtab)
+
+
+@tools_app.command("doctor")
+def tools_doctor(workspace: Optional[Path] = WorkspaceOpt):
+    """Check external tools (git, claude, codex, configured JDK, decompilers)."""
+    from .tools import DecompilerAdapter
+    cfg = CorvusConfig()
+    if workspace is not None:
+        cfg = load_config(resolve_run_dir(workspace) / "corvus.yaml")
+    elif (Path.cwd() / "corvus.yaml").is_file():
+        cfg = load_config(Path.cwd() / "corvus.yaml")
+    try:
+        resolved = resolve_jdk(cfg)
+        jdk_err = None
+    except ValueError as exc:
+        resolved = None
+        jdk_err = str(exc)
+
+    decompiler = DecompilerAdapter.from_config(cfg).doctor() if jdk_err is None else None
+
+    table = Table("tool", "status", "path / detail", title="corvus tools doctor")
+    table.columns[2].overflow = "fold"
+    table.add_row("corvus", "✓", __version__)
+    table.add_row("builtin index", "✓", "tree-sitter-java + lxml")
+    if jdk_err is not None:
+        table.add_row("jdk", "✗ invalid", jdk_err)
+    else:
+        assert resolved is not None
+        java_path = shutil.which(resolved.java)
+        detected = detect_jdk_version(java_path, home=resolved.home) if java_path else None
+        jdk_detail = f"{resolved.home or java_path or 'not found'}" + (f" · version {detected}" if detected else "") + f" ({resolved.source})"
+        table.add_row("jdk", "✓" if java_path else "– optional", jdk_detail)
+    if decompiler is not None:
+        table.add_row("decompiler", "✓" if decompiler.available else "– optional", decompiler.detail)
+    for name, required in (("git", True), ("claude", False), ("codex", False)):
+        path = shutil.which(name)
+        mark = "✓" if path else ("✗ required" if required else "– optional")
+        table.add_row(name, mark, path or "not on PATH")
+    console.print(table)
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()
