@@ -637,3 +637,47 @@ def test_parallel_workers_priority_order_and_v1_hooks(tmp_path: Path):
         assert rec.record_pruned(stage="analyze", agent_role="analyze", reason="smoke") > 0
     finally:
         store.close()
+
+
+def test_unknown_summary_and_forged_searched_reject_cleanly_without_fk_crash(tmp_path: Path):
+    """Hallucinated step `summaries` or forged `searched` tool_call_ids reject + retry instead of FK IntegrityError."""
+    store, run_dir, _, cfg, skills, broker = _setup_workspace(tmp_path / "fk", ["tenant-idor"])
+    try:
+        _confirm_tenant_conventions(store)
+        tc = broker.invoke("q.filters", {}, attempt_ref="human")
+        preview = next(
+            u for u in store.list_units(skill_id="tenant-idor")
+            if u.applicable and "previewTitle" in u.prefilter["entry_symbol"]
+        )
+        for u in store.list_units(skill_id="tenant-idor"):
+            if u.id != preview.id:
+                store.update_unit_state(u.id, m.UnitStatus.not_applicable)
+
+        # Attempt 1 cites a nonexistent summary id; Attempt 2 cites a forged searched id; Attempt 3 succeeds cleanly
+        bad_summary = _preview_valid_output(tc.tool_call_id)
+        bad_summary["steps"]["resolve_sink"]["summaries"] = ["S-FAKE-PROSE"]
+        bad_searched = _preview_valid_output(tc.tool_call_id)
+        bad_searched["steps"]["global_filter"]["searched"] = ["tc_forged_999"]
+        good = _preview_valid_output(tc.tool_call_id)
+
+        seen_rejections: list[str | None] = []
+        payloads = [bad_summary, bad_searched, good]
+
+        def scripted(req: AgentRequest) -> dict:
+            seen_rejections.append(req.context.get("prev_rejection"))
+            return payloads[len(seen_rejections) - 1]
+
+        mock = MockAgentAdapter({"analyze": [scripted, scripted, scripted]})
+        cfg.concurrency["agents"] = 1
+        sched = BlackboardScheduler(store, run_dir, cfg, skills, {"default": mock}, broker)
+        summary = sched.run()
+
+        assert summary.units_complete == 1
+        assert summary.tasks_succeeded == 1
+        assert seen_rejections[0] is None
+        assert "unknown_summary" in (seen_rejections[1] or "") and "S-FAKE-PROSE" in (seen_rejections[1] or "")
+        assert "unknown_tool_call" in (seen_rejections[2] or "") and "tc_forged_999" in (seen_rejections[2] or "")
+        attempts = [a for a in store.list_attempts() if a.status != "running"]
+        assert [a.status for a in attempts] == ["rejected", "rejected", "succeeded"]
+    finally:
+        store.close()

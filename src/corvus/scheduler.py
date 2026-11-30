@@ -729,6 +729,36 @@ class BlackboardScheduler:
                 verified.append((item, res))
         return verified, rejected
 
+    def _validate_step_references(
+        self,
+        w_store: BlackboardStore,
+        unit: AuditUnit,
+        steps: dict[str, StepAnswer],
+    ) -> list[str]:
+        """Reject unknown summary IDs or forged tool_call IDs before persisting step answers."""
+        valid_summaries = sorted(s.id for s in w_store.list_summaries(skill_id=unit.skill_id, status="valid"))
+        valid_summary_set = set(valid_summaries)
+        valid_tool_calls = {
+            tc.id for tc in w_store.list_tool_calls()
+            if tc.policy_decision == "allow" and tc.result_sha256
+        }
+        errors: list[str] = []
+        avail = ", ".join(valid_summaries) if valid_summaries else "none; leave summaries as []"
+        for step_id, ans in steps.items():
+            for sid in ans.summaries:
+                if sid not in valid_summary_set:
+                    errors.append(
+                        f"[step:{step_id}] unknown_summary: '{sid}' is not a valid method summary ID "
+                        f"(available: {avail})"
+                    )
+            for tc_id in ans.searched:
+                if tc_id not in valid_tool_calls:
+                    errors.append(
+                        f"[step:{step_id}] unknown_tool_call: searched '{tc_id}' is not an allowed "
+                        "tool_call_id recorded in this run"
+                    )
+        return errors
+
     def _persist_steps_and_gaps(
         self,
         w_store: BlackboardStore,
@@ -742,6 +772,7 @@ class BlackboardScheduler:
         src_sym: str | None,
         dst_sym: str | None,
     ) -> tuple[list[GapRecord], list[str]]:
+        valid_summary_ids = {s.id for s in w_store.list_summaries(skill_id=unit.skill_id, status="valid")}
         gap_key_to_id: dict[str, str] = {}
         inserted_gaps: list[GapRecord] = []
         for idx, g in enumerate(gaps):
@@ -776,18 +807,19 @@ class BlackboardScheduler:
                 if ref not in sf_ids:
                     sf_ids.append(ref)
             gap_id = gap_key_to_id.get(ans.gap) if ans.gap else None
+            valid_step_summaries = [sid for sid in ans.summaries if sid in valid_summary_ids]
             w_store.upsert_step_answer(StepAnswerRecord(
                 unit_id=unit.id,
                 step_id=step_id,
                 answer=ans.answer,
                 evidence_ids=ev_ids,
-                summary_ids=list(ans.summaries),
+                summary_ids=valid_step_summaries,
                 shared_fact_ids=sf_ids,
                 gap_id=gap_id,
                 attempt_ref=attempt_ref,
                 revoked=False,
             ))
-            for sid in ans.summaries:
+            for sid in valid_step_summaries:
                 w_store.add_summary_use(SummaryUse(summary_id=sid, unit_id=unit.id, step_id=step_id))
                 if sid not in used_summaries:
                     used_summaries.append(sid)
@@ -955,8 +987,11 @@ class BlackboardScheduler:
             return
 
         verified_items, rejected_items = self._verify_all_evidence(w_store, unit, out.evidence)
-        if rejected_items:
-            reason = "; ".join(f"[{item.key}] {rej.code}: {rej.reason}" for item, rej in rejected_items)
+        ref_errors = self._validate_step_references(w_store, unit, out.steps)
+        if rejected_items or ref_errors:
+            parts = [f"[{item.key}] {rej.code}: {rej.reason}" for item, rej in rejected_items]
+            parts.extend(ref_errors)
+            reason = "; ".join(parts)
             self._handle_rejection_or_error(
                 w_store, task, db_no, logical_no, role, model, reason,
                 skill_id=skill.id, src_sym=src_sym, dst_sym=dst_sym, resp=resp,
@@ -1212,8 +1247,11 @@ class BlackboardScheduler:
             return
 
         verified_items, rejected_items = self._verify_all_evidence(w_store, unit, out.evidence)
-        if rejected_items:
-            reason = "; ".join(f"[{item.key}] {rej.code}: {rej.reason}" for item, rej in rejected_items)
+        ref_errors = self._validate_step_references(w_store, unit, out.steps)
+        if rejected_items or ref_errors:
+            parts = [f"[{item.key}] {rej.code}: {rej.reason}" for item, rej in rejected_items]
+            parts.extend(ref_errors)
+            reason = "; ".join(parts)
             self._handle_rejection_or_error(
                 w_store, task, db_no, logical_no, role, model, reason,
                 skill_id=skill.id, src_sym=src_sym, dst_sym=dst_sym, resp=resp,

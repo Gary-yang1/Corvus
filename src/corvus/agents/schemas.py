@@ -15,25 +15,36 @@ class _Out(BaseModel):
 
 class EvidenceItem(_Out):
     key: str
-    kind: EvidenceKind
+    kind: EvidenceKind = Field(
+        description="code/config 需要 path+start_line+end_line+quote；tool 必须填写 corvus-mcp 返回的真实 tool_call_id"
+    )
     path: str | None = None
     start_line: int | None = None
     end_line: int | None = None
     quote: str = ""
     role: str = ""
     observation: str = ""
-    tool_call_id: str | None = None
+    tool_call_id: str | None = Field(
+        default=None,
+        description="kind='tool' 时必填：corvus-mcp 工具调用返回的真实 tool_call_id（不可留空或自造）",
+    )
     item: str | None = None
 
 
 class StepAnswer(_Out):
     answer: str
-    evidence: list[str] = Field(default_factory=list)
-    summaries: list[str] = Field(default_factory=list)
-    conventions: list[str] = Field(default_factory=list)
-    shared_facts: list[str] = Field(default_factory=list)
-    searched: list[str] = Field(default_factory=list)     # tool_call ids (negative index proof)
-    gap: str | None = None                                # key of an entry in `gaps`
+    evidence: list[str] = Field(default_factory=list, description="本输出 evidence 数组中对应条目的 key 列表")
+    summaries: list[str] = Field(
+        default_factory=list,
+        description="只能填写提示词中已提供的方法摘要 ID（如 'S-001'）；若无可用摘要必须为空数组 []，禁止填文字总结或自造 ID",
+    )
+    conventions: list[str] = Field(default_factory=list, description="已确认的项目约定键名列表，无则 []")
+    shared_facts: list[str] = Field(default_factory=list, description="提示词中已提供的共享事实 ID 列表，无则 []")
+    searched: list[str] = Field(
+        default_factory=list,
+        description="否定性检索的真实 tool_call_id 列表（来自本轮 corvus-mcp 返回值，例如 q.filters/fs.grep）",
+    )
+    gap: str | None = Field(default=None, description="本输出 gaps 数组中对应缺口的 key，无缺口时为 null")
 
 
 class TaintFlow(_Out):
