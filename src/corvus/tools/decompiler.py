@@ -74,9 +74,9 @@ class _Bytecode(_Args):
 OPERATIONS = (
     OperationSpec(
         "decompile.class",
-        "Decompile one class of a registered artifact (the application jar at prepare, dependencies on "
-        "first use) and read lines of the read-only result. `path` is relative to the run directory; "
-        "pass start_line / end_line to read a range.",
+        "Decompile one class from a registered binary JAR/WAR/CLASS artifact (NOT project source files; "
+        "for snapshot source files use `q.symbol` and `fs.read_lines`) and read lines of the read-only result. "
+        "`path` is relative to the run directory; pass start_line / end_line to read a range.",
         _Class, cacheable=False),
     OperationSpec(
         "decompile.find",
@@ -395,7 +395,10 @@ class DecompilerAdapter:
     def _entry(self, run: RunContext, fqcn: str) -> ClassEntry:
         entries = self._entries(run)[1].get(_check_fqcn(fqcn))
         if not entries:
-            raise ValueError(f"class not found in the registered artifacts: {fqcn}")
+            raise ValueError(
+                f"class not found in the registered artifacts: {fqcn} "
+                "(for snapshot source files, use q.symbol and fs.read_lines)"
+            )
         return _pick(entries)
 
     def _load(self, run: RunContext, artifact, entries: list[ClassEntry], outers: set[str]) -> dict[str, bytes]:

@@ -97,8 +97,9 @@ class Workspace:
         from .mcp_broker import ToolBroker, default_adapters
         from .tools import RunContext
         max_calls = int(self.config.tools.get("per_attempt", {}).get("max_calls", 60))
-        return ToolBroker(RunContext(store or self.store, self.run_id, self.src, self.run_dir),
-                          adapters=default_adapters(self.config), max_calls=max_calls)
+        db = store or self.store
+        return ToolBroker(RunContext(db, self.run_id, self.src, self.run_dir),
+                          adapters=default_adapters(self.config, store=db), max_calls=max_calls)
 
 
 def _open(workspace: Path | None) -> Workspace:

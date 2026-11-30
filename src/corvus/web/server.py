@@ -189,7 +189,7 @@ class _RunController:
         max_calls = int(cfg.tools.get("per_attempt", {}).get("max_calls", 60))
         broker = ToolBroker(
             RunContext(store, self.run_id, src_root, self.run_dir),
-            adapters=default_adapters(cfg),
+            adapters=default_adapters(cfg, store=store),
             max_calls=max_calls,
         )
         ranker = make_ranker_handler(skills, src_root) if cfg.prefilter.ranker.get("enabled") else None

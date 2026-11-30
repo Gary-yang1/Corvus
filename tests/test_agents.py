@@ -146,7 +146,8 @@ def test_challenge_prompt_is_blind_and_wrapped():
 
 def test_analyze_prompt_contents_and_retry():
     unit = m.AuditUnit(id="U-1", unit_mode="entry", target_id="t1", skill_id="tenant-idor",
-                       prefilter={"result": "reach", "chain": ["A#b", "M#q"]})
+                       prefilter={"result": "reach", "chain": ["A#b", "M#q"]},
+                       dep_files=["src/main/java/demo/cards/CardQueries.java"])
     target = m.TargetSymbol(id="t1", symbol_id="java:demo.CardQueries#previewTitle(java.lang.String)",
                             target_kind="entry", protocol_or_category="http", path_or_pattern="GET /cards/{id}")
     convs = [m.Convention(key="tenant.column", value="tenant_id", status="confirmed"),
@@ -162,6 +163,7 @@ def test_analyze_prompt_contents_and_retry():
         assert f"`{st.id}`" in first.user and st.ask in first.user
     assert TENANT.sections["analyze"] in first.user and TENANT.sections["challenge"] not in first.user
     assert target.symbol_id in first.user and "GET /cards/{id}" in first.user
+    assert "src/main/java/demo/cards/CardQueries.java" in first.user and "fs.read_lines" in first.system
     assert "tenant.column" in first.user and "UNCONFIRMED_GUESS" not in first.user      # only confirmed
     assert "S-1" in first.user and "S-OLD" not in first.user                             # only valid summaries
     assert "references" not in first.user.split("## 审计单元")[0].split("## 最大补证")[1]    # nothing activated

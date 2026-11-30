@@ -225,7 +225,10 @@ def test_stdio_registers_tools_and_audits_with_subprocess_token(run):
             async with ClientSession(reader, writer) as session:
                 await asyncio.wait_for(session.initialize(), timeout=10)
                 tools = await session.list_tools()
-                assert {tool.name for tool in tools.tools} == {operation.name for operation in broker.operations()}
+                tool_names = {tool.name for tool in tools.tools}
+                assert tool_names == {operation.name for operation in broker.operations()}
+                # Source-only runs (no registered artifacts) hide decompile.* so agents read source directly
+                assert not any(name.startswith("decompile.") for name in tool_names)
                 mapper = await session.call_tool("q.mapper", QUERY)
                 source = await session.call_tool("fs.read_lines", {"path": MAPPER, "end_line": 1})
                 malformed = await session.call_tool("q.mapper", {**QUERY, "attempt_ref": "human"})

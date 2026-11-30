@@ -71,10 +71,20 @@ def _token_digest(token: str) -> str:
     return sha256(token.encode("utf-8")).hexdigest()
 
 
-def default_adapters(config: CorvusConfig | None = None) -> list[ToolAdapter]:
-    """Built-in read-only tool adapters shared by CLI, server, and stdio MCP."""
-    decompiler = DecompilerAdapter.from_config(config) if config is not None else DecompilerAdapter()
-    return [BuiltinIndexAdapter(), decompiler]
+def default_adapters(
+    config: CorvusConfig | None = None,
+    *,
+    store: BlackboardStore | None = None,
+) -> list[ToolAdapter]:
+    """Built-in read-only tool adapters shared by CLI, server, and stdio MCP.
+
+    When `store` is supplied and has no registered binary artifacts, decompiler operations are
+    omitted so agents do not mistakenly invoke `decompile.class` on plain source files.
+    """
+    adapters: list[ToolAdapter] = [BuiltinIndexAdapter()]
+    if store is None or store.list_artifacts():
+        adapters.append(DecompilerAdapter.from_config(config) if config is not None else DecompilerAdapter())
+    return adapters
 
 
 class ToolBroker:
@@ -90,7 +100,7 @@ class ToolBroker:
         self.max_calls = max_calls
         self.allowed_operations = frozenset(allowed_operations) if allowed_operations is not None else None
         self._operations: dict[str, tuple[ToolAdapter, OperationSpec]] = {}
-        for adapter in default_adapters() if adapters is None else adapters:
+        for adapter in default_adapters(store=run.store) if adapters is None else adapters:
             for operation in adapter.operations():
                 if operation.name in self._operations:
                     raise ValueError(f"duplicate tool operation: {operation.name}")
@@ -358,7 +368,7 @@ def main() -> None:
         run = RunContext(store, runs[0]["id"], src_root, run_dir)
         broker = ToolBroker(
             run,
-            adapters=default_adapters(config),
+            adapters=default_adapters(config, store=store),
             max_calls=config.tools.get("per_attempt", {}).get("max_calls", 60),
         )
         if broker.validate_attempt_token(token) is None:
