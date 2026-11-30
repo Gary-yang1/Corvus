@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from .config import CorvusConfig
 from .models import SkillSpec, TaskType, UnitMode, UnitStatus, UsageStat
-from .prefilter import unit_closure_symbols
+from .prefilter import build_closure_graph, unit_closure_symbols
 from .store import BlackboardStore
 
 PLAN_ROLES: tuple[tuple[str, TaskType], ...] = (
@@ -99,10 +99,12 @@ def find_hot_methods(
         return []
     symbols_by_id = {s.id: s for s in store.list_symbols()}
     targets_by_id = {t.id: t for t in store.list_targets()}
+    edges = store.list_edges()
     has_outgoing = {
-        e.src for e in store.list_edges()
+        e.src for e in edges
         if e.kind in ("call", "dispatch", "mapper", "reads_table", "writes_table", "include")
     }
+    closure_graph = build_closure_graph(store, edges=edges, targets_by_id=targets_by_id)
     candidates: list[HotMethodCandidate] = []
 
     for skill in skills:
@@ -112,7 +114,7 @@ def find_hot_methods(
         ]
         by_method: dict[str, list[str]] = defaultdict(list)
         for unit in units:
-            closure = unit_closure_symbols(store, unit, closure_depth=closure_depth)
+            closure = unit_closure_symbols(store, unit, closure_depth=closure_depth, graph=closure_graph)
             # Exclude the unit's own top-level entry from its callee count so only shared callees/wrappers count.
             own_entry = unit.prefilter.get("entry_symbol")
             if not own_entry and unit.unit_mode == UnitMode.entry:

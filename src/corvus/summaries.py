@@ -30,7 +30,7 @@ from .models import (
     TaskType,
     UnitStatus,
 )
-from .prefilter import unit_closure_symbols
+from .prefilter import build_closure_graph, unit_closure_symbols
 from .store import BlackboardStore
 from .validator import EvidenceInput, Rejection, VerifiedEvidence, verify_evidence
 
@@ -114,6 +114,7 @@ def find_hot_methods_topo(
     symbols_by_id = {s.id: s for s in store.list_symbols()}
     targets_by_id = {t.id: t for t in store.list_targets()}
     edges = store.list_edges()
+    closure_graph = build_closure_graph(store, edges=edges, targets_by_id=targets_by_id)
 
     fwd: dict[str, set[str]] = defaultdict(set)
     for e in edges:
@@ -130,7 +131,7 @@ def find_hot_methods_topo(
 
     counts: dict[str, set[str]] = defaultdict(set)
     for unit in units:
-        closure = unit_closure_symbols(store, unit, closure_depth=closure_depth)
+        closure = unit_closure_symbols(store, unit, closure_depth=closure_depth, graph=closure_graph)
         own_entry = unit.prefilter.get("entry_symbol")
         if not own_entry and unit.unit_mode == "entry":
             target = targets_by_id.get(unit.target_id)
@@ -247,12 +248,15 @@ def _potential_citation_count(
         u.unit_id for u in store.list_summary_uses(summary_id=summary_id)
         if u.unit_id
     }
+    applicable_units = [
+        unit for unit in store.list_units(skill_id=skill_id)
+        if unit.applicable and unit.status != UnitStatus.not_applicable
+    ]
+    closure_graph = build_closure_graph(store) if applicable_units else None
     closure_units = {
         unit.id
-        for unit in store.list_units(skill_id=skill_id)
-        if unit.applicable
-        and unit.status != UnitStatus.not_applicable
-        and symbol_id in unit_closure_symbols(store, unit, closure_depth=closure_depth)
+        for unit in applicable_units
+        if symbol_id in unit_closure_symbols(store, unit, closure_depth=closure_depth, graph=closure_graph)
     }
     return len(recorded_units | closure_units)
 

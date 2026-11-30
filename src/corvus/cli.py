@@ -248,7 +248,7 @@ def init(
     console.print(f"  index: {summary.symbols} symbols · {summary.edges} edges · {summary.targets} targets")
     console.print(f"  prefilter: {len(units)} units · {retained} retained · {len(units) - retained} excluded")
     if inherited is not None:
-        console.print(f"  incremental: base {base_dir.name} · {_json(inherited)[:400]}")
+        console.print(f"  incremental: base {base_dir.name} · {_json(inherited)[:400]}", markup=False)
     console.print("next: corvus plan → corvus conventions --confirm-all → corvus run")
 
 
@@ -266,7 +266,7 @@ def plan(workspace: Optional[Path] = WorkspaceOpt):
     with _open(workspace) as ws:
         estimate = build_plan(ws.store, ws.run_id, ws.config, list(ws.skills().values()),
                               hot_threshold=ws.config.summaries.hot_threshold)
-        console.print(format_plan_table(estimate))
+        console.print(format_plan_table(estimate), markup=False, highlight=False)
 
 
 @app.command()

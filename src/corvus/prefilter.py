@@ -246,14 +246,23 @@ def _backward_slice(
     start: str,
     bwd: dict[str, list[EdgeRecord]],
     max_depth: int,
+    *,
+    stop_at: set[str] | frozenset[str] | None = None,
 ) -> tuple[set[str], dict[str, list[str]]]:
-    """Bounded backward BFS returning (visited_symbols, shortest_forward_chain_from_symbol_to_start)."""
+    """Bounded backward BFS returning (visited_symbols, shortest_forward_chain_from_symbol_to_start).
+
+    When `stop_at` is provided, matching nodes are recorded as reachable but not expanded further
+    upstream, so entry-to-entry delegation (e.g. Servlet `doGet -> doPost`) collapses to the closer
+    entry without dropping independent non-delegated paths.
+    """
     visited: set[str] = {start}
     chains: dict[str, list[str]] = {start: [start]}
     queue: deque[tuple[str, int]] = deque([(start, 0)])
     while queue:
         cur, depth = queue.popleft()
         if depth >= max_depth:
+            continue
+        if stop_at and cur in stop_at:
             continue
         for edge in bwd.get(cur, ()):
             if edge.src not in visited:
@@ -263,15 +272,44 @@ def _backward_slice(
     return visited, chains
 
 
+ClosureGraph = tuple[
+    dict[str, list[EdgeRecord]],
+    dict[str, list[EdgeRecord]],
+    dict[str, TargetSymbol],
+]
+
+
+def build_closure_graph(
+    store: BlackboardStore,
+    *,
+    edges: list[EdgeRecord] | None = None,
+    targets_by_id: dict[str, TargetSymbol] | None = None,
+) -> ClosureGraph:
+    """Precompute call-graph adjacency lists and target lookup once for batch closure queries."""
+    edge_list = store.list_edges() if edges is None else edges
+    fwd, bwd = _build_adj(edge_list, _GRAPH_EDGES)
+    targets = {t.id: t for t in store.list_targets()} if targets_by_id is None else targets_by_id
+    return fwd, bwd, targets
+
+
 def unit_closure_symbols(
     store: BlackboardStore,
     unit: AuditUnit,
     closure_depth: int = 12,
+    *,
+    graph: ClosureGraph | None = None,
 ) -> set[str]:
     """Return all symbols belonging to a unit's call closure / slice."""
-    edges = store.list_edges()
-    fwd, bwd = _build_adj(edges, _GRAPH_EDGES)
-    targets = {t.id: t for t in store.list_targets()}
+    if unit.unit_mode == UnitMode.sink:
+        chain = unit.prefilter.get("chain")
+        if isinstance(chain, list) and chain:
+            result = {s for s in chain if isinstance(s, str)}
+            sink_caller = unit.prefilter.get("sink_caller")
+            if isinstance(sink_caller, str):
+                result.add(sink_caller)
+            return result
+
+    fwd, bwd, targets = build_closure_graph(store) if graph is None else graph
     target = targets.get(unit.target_id)
     if target is None:
         return set()
@@ -281,13 +319,6 @@ def unit_closure_symbols(
         return visited
 
     if unit.unit_mode == UnitMode.sink:
-        chain = unit.prefilter.get("chain")
-        if isinstance(chain, list) and chain:
-            result = {s for s in chain if isinstance(s, str)}
-            sink_caller = unit.prefilter.get("sink_caller")
-            if isinstance(sink_caller, str):
-                result.add(sink_caller)
-            return result
         visited, _ = _backward_slice(target.symbol_id, bwd, closure_depth)
         return visited
 
@@ -514,14 +545,25 @@ def _prefilter_sink_skill(
 
     for base in base_sites:
         start_caller = base.caller_symbol or base.symbol_id
-        visited, chains = _backward_slice(start_caller, bwd, slice_depth)
+        visited, chains = _backward_slice(start_caller, bwd, slice_depth, stop_at=enabled_entries)
         reachable_entries = sorted(visited & enabled_entries)
+        reachable_set = set(reachable_entries)
         origin_overrides = overrides_by_origin.get(base.id, {})
 
         if reachable_entries:
             for entry_sym in reachable_entries:
                 caller_chain = chains[entry_sym]
                 full_chain = [*caller_chain, base.symbol_id] if caller_chain[-1] != base.symbol_id else list(caller_chain)
+
+                # Record outer entries that delegate to `entry_sym` (e.g. Servlet `doGet -> doPost`)
+                # as aliases on this unit instead of spawning duplicate units for the same sink.
+                rem_depth = max(0, slice_depth - (len(caller_chain) - 1))
+                if rem_depth > 0 and bwd.get(entry_sym):
+                    up_visited, _ = _backward_slice(entry_sym, bwd, rem_depth)
+                    delegating_entries = sorted((up_visited & enabled_entries) - reachable_set)
+                else:
+                    delegating_entries = []
+                entries = [entry_sym, *delegating_entries]
 
                 # Check if any node along entry -> caller has a proven compile-time constant override
                 const_override = next(
@@ -530,11 +572,12 @@ def _prefilter_sink_skill(
                 )
                 effective_site = const_override or base
                 is_const = bool(effective_site.all_args_constant)
-                dep_files = _collect_dep_files(set(full_chain), symbols_by_id, extra_config_paths)
+                dep_files = _collect_dep_files(set(full_chain) | set(delegating_entries), symbols_by_id, extra_config_paths)
                 if base.path and base.path not in dep_files:
                     dep_files = sorted([*dep_files, base.path])
 
                 uid = _unit_id(skill.id, entry_sym, base.id)
+                extra_meta = {"delegated_entries": delegating_entries} if delegating_entries else {}
                 if exclude_const and is_const:
                     unit = AuditUnit(
                         id=uid,
@@ -550,9 +593,10 @@ def _prefilter_sink_skill(
                             "sink_pattern": base.path_or_pattern,
                             "all_args_constant": True,
                             "chain": full_chain,
-                            "entries": [entry_sym],
+                            "entries": entries,
                             "sinks": [base.symbol_id],
                             "priority": 0,
+                            **extra_meta,
                         },
                         status=UnitStatus.not_applicable,
                         reason=(
@@ -584,9 +628,10 @@ def _prefilter_sink_skill(
                             "sink_pattern": base.path_or_pattern,
                             "all_args_constant": False,
                             "chain": full_chain,
-                            "entries": [entry_sym],
+                            "entries": entries,
                             "sinks": [base.symbol_id],
                             "priority": 2,
+                            **extra_meta,
                         },
                         status=UnitStatus.pending,
                         reason=f"prefilter retained (reach): {entry_sym} reaches sink {base.path_or_pattern}",

@@ -59,7 +59,8 @@ def test_full_cli_chain_on_sample(tmp_path: Path):
     assert not (rd / "src" / "skills").exists()                       # scope excludes the sample's skill copies
     assert sorted(p.name for p in (rd / "skills").iterdir()) == ["cmd-injection", "deserialization", "tenant-idor"]
 
-    assert "analyze" in cli("plan", "-w", ws)
+    plan_out = cli("plan", "-w", ws)
+    assert "analyze" in plan_out and "[cmd-injection@" in plan_out and "tenant-idor@" in plan_out
     out = cli("units", "-w", ws)
     assert "no_reach_closed" in out and "reach" in out
 

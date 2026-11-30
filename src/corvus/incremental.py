@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from .config import CorvusConfig, load_config
 from .indexer.query import q_callees, q_callers, q_filters
 from .models import AuditRun, AuditUnit, SkillSpec, SummaryUse, TargetSymbol
-from .prefilter import unit_closure_symbols
+from .prefilter import ClosureGraph, build_closure_graph, unit_closure_symbols
 from .review import confirmed_by_root, latest_reviews, sync_findings
 from .snapshot import path_matches
 from .store import BlackboardStore
@@ -268,6 +268,8 @@ class _Inheritance:
         self.uses = base.list_summary_uses()
         self.old_edges = _outgoing(base)
         self.new_edges = _outgoing(current)
+        self.old_graph = build_closure_graph(base)
+        self.new_graph = build_closure_graph(current)
         self.hyp_ids = {hyp.id for hyp in current.list_hypotheses()}
         self.summary_files: dict[str, set[str]] = {}
         previous = get_incremental_plan(base, plan.base_run_id)
@@ -386,8 +388,11 @@ class _Inheritance:
         return inherited
 
 
-def _closure(store: BlackboardStore, unit: AuditUnit, depth: int, skill: SkillSpec) -> set[str]:
-    symbols = unit_closure_symbols(store, unit, depth)
+def _closure(
+    store: BlackboardStore, unit: AuditUnit, depth: int, skill: SkillSpec,
+    *, graph: ClosureGraph | None = None,
+) -> set[str]:
+    symbols = unit_closure_symbols(store, unit, depth, graph=graph)
     if unit.unit_mode == "sink":
         entry = unit.prefilter.get("entry_symbol")
         caller = unit.prefilter.get("sink_caller")
@@ -444,8 +449,8 @@ def _copy_unit(
     if (old.conclusion == "has_hypothesis" and not hyps) or any(base.list_gaps(hyp_id=hyp.id) for hyp in hyps):
         return False
 
-    previous = _closure(base, old, old_depth, skill)
-    current = _closure(cur, new, new_depth, skill)
+    previous = _closure(base, old, old_depth, skill, graph=state.old_graph)
+    current = _closure(cur, new, new_depth, skill, graph=state.new_graph)
     paths = set(old.dep_files) | set(new.dep_files) | {symbol_paths[s] for s in previous if symbol_paths.get(s)}
     if not paths or previous != current or not all(state.same_file(path) for path in paths):
         return False

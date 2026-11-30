@@ -291,6 +291,116 @@ def test_sink_mode_direct_constant_and_standalone_non_constant_sink(store: Black
     assert builder.applicable is True and builder.prefilter["verdict"] == "no_reach_open"
 
 
+def test_sink_mode_collapses_delegated_entries_and_preserves_independent_paths(store: BlackboardStore, tmp_path: Path):
+    repo = _write_repo(tmp_path / "servlet_app", {
+        "src/app/BenchmarkServlet.java": """
+            package app;
+            import javax.servlet.http.*;
+            import javax.servlet.annotation.WebServlet;
+            @WebServlet("/bench")
+            public class BenchmarkServlet extends HttpServlet {
+                @Override
+                public void doGet(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+                    doPost(req, resp);
+                }
+                @Override
+                public void doPost(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+                    String cmd = req.getParameter("cmd");
+                    Runtime.getRuntime().exec(cmd);
+                }
+            }
+        """,
+        "src/app/ConstServlet.java": """
+            package app;
+            import javax.servlet.http.*;
+            import javax.servlet.annotation.WebServlet;
+            @WebServlet("/const")
+            public class ConstServlet extends HttpServlet {
+                @Override
+                public void doGet(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+                    doPost(req, resp);
+                }
+                @Override
+                public void doPost(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+                    new ProcessBuilder("uname", "-r").start();
+                }
+            }
+        """,
+        "src/app/DualPathController.java": """
+            package app;
+            import org.springframework.web.bind.annotation.*;
+            @RestController
+            public class DualPathController {
+                private void run(String cmd) throws Exception {
+                    Runtime.getRuntime().exec(cmd);
+                }
+                private void altHelper(String cmd) throws Exception {
+                    run(cmd);
+                }
+                @GetMapping("/a")
+                public void entryA(String cmd) throws Exception {
+                    entryB(cmd);
+                    altHelper(cmd);
+                }
+                @PostMapping("/b")
+                public void entryB(String cmd) throws Exception {
+                    run(cmd);
+                }
+            }
+        """,
+    })
+    build_index(store, "run_001", repo)
+    skill = discover_skills(SKILLS_DIR, enabled=["cmd-injection"])["cmd-injection"]
+    generate_and_prefilter_units(store, "run_001", [skill])
+
+    units = store.list_units(skill_id="cmd-injection")
+    bench_units = [u for u in units if "BenchmarkServlet#" in u.prefilter["entry_symbol"]]
+    assert len(bench_units) == 1
+    assert "#doPost(" in bench_units[0].prefilter["entry_symbol"]
+    assert any("#doGet(" in e for e in bench_units[0].prefilter["entries"])
+    assert any("#doGet(" in e for e in bench_units[0].prefilter["delegated_entries"])
+
+    const_units = [u for u in units if "ConstServlet#" in u.prefilter["entry_symbol"]]
+    assert len(const_units) == 1
+    assert const_units[0].applicable is False and const_units[0].status == "not_applicable"
+    assert "#doPost(" in const_units[0].prefilter["entry_symbol"]
+    assert any("#doGet(" in e for e in const_units[0].prefilter["entries"])
+
+    dual_entries = {
+        u.prefilter["entry_symbol"].split("#")[1].split("(")[0]
+        for u in units if "DualPathController#" in u.prefilter["entry_symbol"]
+    }
+    assert dual_entries == {"entryA", "entryB"}
+
+
+def test_find_hot_methods_avoids_repeated_edge_table_scans(store: BlackboardStore, monkeypatch: pytest.MonkeyPatch):
+    from corvus.prefilter import unit_closure_symbols
+
+    build_index(store, "run_001", SAMPLE_DIR)
+    skills = list(discover_skills(SKILLS_DIR, enabled=["tenant-idor", "cmd-injection", "deserialization"]).values())
+    generate_and_prefilter_units(store, "run_001", skills)
+
+    edge_calls = 0
+    orig_list_edges = store.list_edges
+
+    def counting_list_edges(*args, **kwargs):
+        nonlocal edge_calls
+        edge_calls += 1
+        return orig_list_edges(*args, **kwargs)
+
+    monkeypatch.setattr(store, "list_edges", counting_list_edges)
+
+    # Sink unit with precomputed chain short-circuits without scanning edges
+    sink_unit = next(u for u in store.list_units(skill_id="cmd-injection") if u.applicable)
+    closure = unit_closure_symbols(store, sink_unit)
+    assert closure and edge_calls == 0
+
+    # find_hot_methods scans edges only once regardless of unit count
+    hot = find_hot_methods(store, skills, hot_threshold=2)
+    assert len(hot) == 2
+    assert edge_calls == 1
+
+
 # ---------------------------------------------------------------- config mode: absent vs present
 
 def test_config_mode_prefilter_present_and_absent(store: BlackboardStore, tmp_path: Path):
