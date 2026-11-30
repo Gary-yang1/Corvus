@@ -251,3 +251,27 @@ def test_cli_init_and_switch_jdk_profiles(tmp_path: Path):
     assert "17.0.11" in doc and "config.jdk.profiles[17]" in doc and "temurin-17.jdk" in doc
     saved = yaml.safe_load((run_dir(ws) / "corvus.yaml").read_text(encoding="utf-8"))
     assert saved["jdk"]["active"] == "17" and saved["jdk"]["profiles"]["17"] == str(jdk17)
+
+
+def test_runtime_config_strips_mock_model_and_applies_cli_model_overrides(tmp_path: Path):
+    from corvus.cli import _open, _runtime_config
+
+    ws = tmp_path / "ws"
+    cli("init", SAMPLE, "--skills", "cmd-injection", "--workspace", ws)
+
+    with _open(ws) as open_ws:
+        # Real adapters must not inherit placeholder "mock" from default corvus.yaml
+        cfg_default = _runtime_config(open_ws, "claude", "codex")
+        assert cfg_default.agents["analyze"].model == ""
+        assert cfg_default.agents["summarize"].model == ""
+        assert cfg_default.agents["challenge"].model == ""
+
+        # Explicit CLI overrides propagate to main roles and challenge separately
+        cfg_override = _runtime_config(
+            open_ws, "claude", "codex",
+            model="claude-sonnet-4-6", challenge_model="gpt-5.4",
+        )
+        assert cfg_override.agents["analyze"].model == "claude-sonnet-4-6"
+        assert cfg_override.agents["summarize"].model == "claude-sonnet-4-6"
+        assert cfg_override.agents["recon"].model == "claude-sonnet-4-6"
+        assert cfg_override.agents["challenge"].model == "gpt-5.4"

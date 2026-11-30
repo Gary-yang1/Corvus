@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .base import AgentRequest, AgentResponse, build_response
+from .base import AgentRequest, AgentResponse, build_response, effective_cli_model
 
 DISABLED_FEATURES = ("shell_tool", "unified_exec", "browser_use", "computer_use", "apps")
 
@@ -38,8 +38,9 @@ class CodexCliAdapter:
         cmd += ["-c", f"{mcp}.command={_toml_str(self.mcp_command)}",
                 "-c", f"{mcp}.env.CORVUS_RUN_DIR={_toml_str(str(request.run_dir or ''))}",
                 "-c", f"{mcp}.env.CORVUS_ATTEMPT_TOKEN={_toml_str(request.attempt_token)}"]
-        if request.model:
-            cmd += ["--model", request.model]
+        model = effective_cli_model(request.model)
+        if model:
+            cmd += ["--model", model]
         if request.run_dir:
             cmd += ["-C", str(request.run_dir)]
         return cmd + ["-"]                               # prompt read from stdin
@@ -68,7 +69,8 @@ class CodexCliAdapter:
                                   env={**os.environ, "CORVUS_RUN_DIR": str(request.run_dir or ""),
                                        "CORVUS_ATTEMPT_TOKEN": request.attempt_token})
             if proc.returncode != 0:
-                raise RuntimeError(f"codex CLI exited {proc.returncode}: {proc.stderr.strip()[:500]}")
+                detail = proc.stderr.strip() or proc.stdout.strip()
+                raise RuntimeError(f"codex CLI exited {proc.returncode}: {detail[:500]}")
             text = last.read_text(encoding="utf-8")
         tokens_in, tokens_out = self.parse_usage(proc.stdout)
         return build_response(request.role, text, tokens_in, tokens_out)

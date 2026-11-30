@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,7 @@ from rich.table import Table
 
 from . import __version__
 from .agents import AgentRequest, MockAgentAdapter, make_adapter
+from .agents.base import effective_cli_model
 from .config import (ArtifactConfig, CorvusConfig, apply_jdk_choice, default_config, detect_jdk_version,
                      discover_local_jdks, load_config, normalize_jdk_home, resolve_jdk, save_config)
 from .models import AuditRun, Convention, Project, RunStatus, UnitStatus
@@ -302,12 +304,13 @@ def _label(symbol: str) -> str:
 
 @app.command()
 def recon(
-    adapter: str = typer.Option("mock", help="mock | claude"),
+    adapter: str = typer.Option("mock", help="mock | claude | codex"),
+    model: Optional[str] = typer.Option(None, "--model", help="Override model for --adapter (empty = CLI default)"),
     workspace: Optional[Path] = WorkspaceOpt,
 ):
     """Run the Recon agent: convention candidates + references to mount."""
     with _open(workspace) as ws:
-        sched = _scheduler(ws, adapter, "mock", challenge=False)
+        sched = _scheduler(ws, adapter, "mock", model=model, challenge=False)
         out = sched.run_recon()
         console.print(f"[green]✓[/green] recon: {len(out.conventions)} convention candidate(s); "
                       f"run status {ws.store.get_run(ws.run_id).status}")
@@ -468,11 +471,47 @@ def _demo_mock() -> MockAgentAdapter:
     return DemoMock()
 
 
+def _mcp_command() -> str:
+    sibling = Path(sys.executable).with_name("corvus-mcp")
+    return str(sibling) if sibling.is_file() else "corvus-mcp"
+
+
 def _agent(name: str):
-    return _demo_mock() if name == "mock" else make_adapter(name)
+    return _demo_mock() if name == "mock" else make_adapter(name, mcp_command=_mcp_command())
 
 
-def _scheduler(ws: Workspace, adapter: str, challenge_adapter: str, *, challenge: bool = True):
+def _runtime_config(
+    ws: Workspace,
+    adapter: str,
+    challenge_adapter: str,
+    *,
+    model: str | None = None,
+    challenge_model: str | None = None,
+) -> CorvusConfig:
+    cfg = ws.config.model_copy(deep=True)
+    for role, agent_cfg in cfg.agents.items():
+        if role == "challenge":
+            if challenge_model is not None:
+                agent_cfg.model = challenge_model.strip()
+            elif challenge_adapter != "mock":
+                agent_cfg.model = effective_cli_model(agent_cfg.model)
+        else:
+            if model is not None:
+                agent_cfg.model = model.strip()
+            elif adapter != "mock":
+                agent_cfg.model = effective_cli_model(agent_cfg.model)
+    return cfg
+
+
+def _scheduler(
+    ws: Workspace,
+    adapter: str,
+    challenge_adapter: str,
+    *,
+    model: str | None = None,
+    challenge_model: str | None = None,
+    challenge: bool = True,
+):
     from .challenge import make_challenge_handler, make_ranker_handler
     from .scheduler import BlackboardScheduler
     from .summaries import make_summary_handler
@@ -480,13 +519,18 @@ def _scheduler(ws: Workspace, adapter: str, challenge_adapter: str, *, challenge
     main = _agent(adapter)
     adapters = {"default": main, "challenge": _agent(challenge_adapter)}
     skills = ws.skills()
-    cfg = ws.config
-    ranker = make_ranker_handler(skills, ws.src) if cfg.prefilter.ranker.get("enabled") else None
+    cfg = _runtime_config(ws, adapter, challenge_adapter, model=model, challenge_model=challenge_model)
+    ranker_model = cfg.agents["ranker"].model if "ranker" in cfg.agents else ""
+    summary_model = cfg.agents["summarize"].model if "summarize" in cfg.agents else ""
+    challenge_eff_model = cfg.agents["challenge"].model if "challenge" in cfg.agents else ""
+    ranker = make_ranker_handler(skills, ws.src, model=ranker_model) if cfg.prefilter.ranker.get("enabled") else None
     return BlackboardScheduler(
         ws.store, ws.run_dir, cfg, skills, adapters, ws.broker(), run_id=ws.run_id,
-        summary_handler=make_summary_handler(ws.src, challenge_threshold=cfg.summaries.challenge_threshold)
+        summary_handler=make_summary_handler(ws.src, challenge_threshold=cfg.summaries.challenge_threshold,
+                                             model=summary_model)
         if cfg.summaries.enabled else None,
-        challenge_handler=make_challenge_handler(ws.src, confirm_over=cfg.summaries.invalidation_confirm_over)
+        challenge_handler=make_challenge_handler(ws.src, confirm_over=cfg.summaries.invalidation_confirm_over,
+                                                 model=challenge_eff_model)
         if challenge else None,
         ranker_handler=ranker,
     )
@@ -494,8 +538,11 @@ def _scheduler(ws: Workspace, adapter: str, challenge_adapter: str, *, challenge
 
 @app.command()
 def run(
-    adapter: str = typer.Option("mock", help="mock | claude (analyze/summarize/followup/recon)"),
-    challenge_adapter: str = typer.Option("mock", help="mock | codex (blind challenge)"),
+    adapter: str = typer.Option("mock", help="mock | claude | codex (analyze/summarize/followup/recon)"),
+    challenge_adapter: str = typer.Option("mock", help="mock | codex | claude (blind challenge)"),
+    model: Optional[str] = typer.Option(None, "--model", help="Override model for --adapter (empty = CLI default)"),
+    challenge_model: Optional[str] = typer.Option(None, "--challenge-model",
+                                                  help="Override model for --challenge-adapter (empty = CLI default)"),
     accept_plan: bool = typer.Option(False, "--accept-plan", help="Accept an over-budget plan"),
     resume: bool = typer.Option(False, "--resume", help="Recover stale attempts and continue"),
     no_challenge: bool = typer.Option(False, "--no-challenge", help="Skip the blind Challenge stage"),
@@ -511,7 +558,8 @@ def run(
             enqueue_hot_summary_tasks(ws.store, ws.run_id, list(ws.skills().values()),
                                       hot_threshold=ws.config.summaries.hot_threshold,
                                       closure_depth=ws.config.prefilter.closure_depth)
-        sched = _scheduler(ws, adapter, challenge_adapter, challenge=not no_challenge)
+        sched = _scheduler(ws, adapter, challenge_adapter, model=model, challenge_model=challenge_model,
+                           challenge=not no_challenge)
         if resume:
             recovered = sched.recover_stale_attempts()
             console.print(f"resume: {len(recovered)} stale attempt(s) recovered")

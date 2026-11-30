@@ -13,6 +13,13 @@ from pydantic import BaseModel
 from .schemas import parse_output
 
 _FENCE = re.compile(r"```(?:json|JSON)?\s*\n(.*?)\n\s*```", re.S)
+PLACEHOLDER_MODELS = frozenset({"", "mock", "default", "claude", "codex"})
+
+
+def effective_cli_model(model: str | None) -> str:
+    """Return a real model identifier to forward via `--model`, or `""` to use the CLI default."""
+    cleaned = (model or "").strip()
+    return "" if cleaned.lower() in PLACEHOLDER_MODELS else cleaned
 
 
 @dataclass

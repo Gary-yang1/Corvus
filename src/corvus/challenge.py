@@ -556,6 +556,7 @@ def make_challenge_handler(
     *,
     force_invalidate: bool = False,
     confirm_over: int = 20,
+    model: str = "",
 ):
     """Build a T10 `BlackboardScheduler(challenge_handler=...)` callback for both hypotheses and summaries."""
     def handler(
@@ -587,7 +588,7 @@ def make_challenge_handler(
             return run_challenge_for_summary(
                 store, run_id, summary.id, skill, active_refs, adapter, broker,
                 src_root=src_root, attempt_ref=attempt_ref, attempt_token=attempt_token,
-                force_invalidate=force_invalidate, confirm_over=confirm_over, events=events,
+                model=model, force_invalidate=force_invalidate, confirm_over=confirm_over, events=events,
             )
         hyp = store.get_hypothesis(task.symbol_id)
         unit = store.get_unit(hyp.unit_id)
@@ -601,13 +602,19 @@ def make_challenge_handler(
         ))
         return run_challenge_for_hypothesis(
             store, run_id, hyp.id, skill, active_refs, adapter, broker,
-            src_root=src_root, attempt_ref=attempt_ref, attempt_token=attempt_token, events=events,
+            src_root=src_root, attempt_ref=attempt_ref, attempt_token=attempt_token,
+            model=model, events=events,
         )
 
     return handler
 
 
-def make_ranker_handler(skills: dict[str, SkillSpec], src_root: Path | None = None):
+def make_ranker_handler(
+    skills: dict[str, SkillSpec],
+    src_root: Path | None = None,
+    *,
+    model: str = "",
+):
     """Build a T10 `BlackboardScheduler(ranker_handler=...)` callback."""
     def handler(
         *,
@@ -616,6 +623,6 @@ def make_ranker_handler(skills: dict[str, SkillSpec], src_root: Path | None = No
         units: list[AuditUnit],
         adapter: AgentAdapter,
     ) -> dict[str, int]:
-        return run_ranker(store, run_id, units, adapter, skills=skills, src_root=src_root)
+        return run_ranker(store, run_id, units, adapter, skills=skills, src_root=src_root, model=model)
 
     return handler

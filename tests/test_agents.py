@@ -269,7 +269,10 @@ def test_claude_cli_adapter_command_and_run(tmp_path):
     assert mcp == {"command": "corvus-mcp", "args": [],
                    "env": {"CORVUS_RUN_DIR": str(run_dir), "CORVUS_ATTEMPT_TOKEN": "tok-123"}}
     assert "USER PROMPT" not in cmd                                     # user prompt goes through stdin
-    assert "--model" not in ClaudeCliAdapter().build_command(AgentRequest(role="rank", system="s", user="u"))
+    for placeholder in ("", "mock", "default", "claude", "codex"):
+        assert "--model" not in ClaudeCliAdapter().build_command(
+            AgentRequest(role="rank", system="s", user="u", model=placeholder)
+        )
 
     result = {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.0123,
               "result": "```json\n{\"score\": 2, \"reason\": \"可疑\"}\n```",
@@ -305,6 +308,10 @@ def test_codex_cli_adapter_command_and_run(tmp_path):
         assert flag in cmd
     assert cmd[cmd.index("-o") + 1] == str(last) and cmd[cmd.index("-C") + 1] == str(run_dir)
     assert cmd[cmd.index("--model") + 1] == "gpt-5-codex"
+    for placeholder in ("", "mock", "default", "claude", "codex"):
+        assert "--model" not in CodexCliAdapter().build_command(
+            AgentRequest(role="challenge", system="s", user="u", model=placeholder), last
+        )
     disabled = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--disable"]
     assert {"shell_tool", "unified_exec", "browser_use", "computer_use", "apps"} <= set(disabled)
     overrides = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-c"]

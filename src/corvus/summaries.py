@@ -727,6 +727,7 @@ def make_summary_handler(
     src_root: Path,
     *,
     challenge_threshold: int = 10,
+    model: str = "",
 ):
     """Build a T10 `BlackboardScheduler(summary_handler=...)` callback."""
     def handler(
@@ -759,7 +760,7 @@ def make_summary_handler(
             role="summarize",
             system=prompt.system,
             user=prompt.user,
-            model=getattr(adapter, "name", ""),
+            model=model or getattr(adapter, "name", ""),
             run_dir=broker.run.run_dir,
             attempt_token=attempt_token,
             attempt_no=logical_attempt_no,

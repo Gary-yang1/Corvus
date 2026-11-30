@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 
-from .base import AgentRequest, AgentResponse, build_response
+from .base import AgentRequest, AgentResponse, build_response, effective_cli_model
 
 
 def mcp_server_spec(request: AgentRequest, mcp_command: str) -> dict:
@@ -29,8 +29,9 @@ class ClaudeCliAdapter:
                "--mcp-config", mcp, "--strict-mcp-config",
                "--tools", "",                           # no built-in Read/Bash/Edit: code only via corvus-mcp
                "--allowedTools", "mcp__corvus"]
-        if request.model:
-            cmd += ["--model", request.model]
+        model = effective_cli_model(request.model)
+        if model:
+            cmd += ["--model", model]
         return cmd
 
     def build_env(self, request: AgentRequest) -> dict[str, str]:
@@ -52,6 +53,7 @@ class ClaudeCliAdapter:
                               timeout=request.timeout_s, env=self.build_env(request),
                               cwd=request.run_dir or None)
         if proc.returncode != 0:
-            raise RuntimeError(f"claude CLI exited {proc.returncode}: {proc.stderr.strip()[:500]}")
+            detail = proc.stderr.strip() or proc.stdout.strip()
+            raise RuntimeError(f"claude CLI exited {proc.returncode}: {detail[:500]}")
         text, tokens_in, tokens_out, cost = self.parse_cli_output(proc.stdout)
         return build_response(request.role, text, tokens_in, tokens_out, cost)
