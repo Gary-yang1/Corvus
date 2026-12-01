@@ -681,3 +681,95 @@ def test_unknown_summary_and_forged_searched_reject_cleanly_without_fk_crash(tmp
         assert [a.status for a in attempts] == ["rejected", "rejected", "succeeded"]
     finally:
         store.close()
+
+
+def test_heartbeat_survives_transient_db_error_and_stale_attempt_is_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """Transient DB lock errors must not kill the heartbeat thread, and StaleAttemptError must not crash the batch."""
+    import sqlite3
+    import threading
+    import corvus.scheduler as sched_mod
+
+    # Part A: First 2 heartbeat store opens raise sqlite3.OperationalError; heartbeat retries and keeps lease alive
+    store, run_dir, _, cfg, skills, broker = _setup_workspace(tmp_path / "hb", ["tenant-idor"])
+    try:
+        _confirm_tenant_conventions(store)
+        u_member = next(
+            u for u in store.list_units(skill_id="tenant-idor")
+            if u.applicable and "memberTitle" in u.prefilter["entry_symbol"]
+        )
+        for u in store.list_units(skill_id="tenant-idor"):
+            if u.id != u_member.id:
+                store.update_unit_state(u.id, m.UnitStatus.not_applicable)
+
+        tc = broker.invoke("q.filters", {}, attempt_ref="human")
+        orig_store_cls = sched_mod.BlackboardStore
+        hb_failures = {"left": 2}
+
+        def flaky_store(db_path):
+            if threading.current_thread().name.startswith("lease-") and hb_failures["left"] > 0:
+                hb_failures["left"] -= 1
+                raise sqlite3.OperationalError("database is locked")
+            return orig_store_cls(db_path)
+
+        monkeypatch.setattr(sched_mod, "BlackboardStore", flaky_store)
+        token_valid: list[bool] = []
+
+        def slow_adapter(req: AgentRequest) -> dict:
+            time.sleep(0.45)
+            with orig_store_cls(store.db_path) as ts:
+                tb = ToolBroker(RunContext(ts, "run_001", run_dir / "src", run_dir), adapters=[BuiltinIndexAdapter()])
+                token_valid.append(tb.validate_attempt_token(req.attempt_token) is not None)
+            return _member_safe_output(tc.tool_call_id)
+
+        mock = MockAgentAdapter({"analyze": [slow_adapter]})
+        sched = BlackboardScheduler(
+            store, run_dir, cfg, skills, {"default": mock}, broker,
+            lease_ttl_s=0.35, renew_interval_s=0.06,
+        )
+        summary = sched.run()
+        assert hb_failures["left"] == 0
+        assert token_valid == [True]
+        assert summary.units_complete == 1 and summary.tasks_succeeded == 1
+    finally:
+        monkeypatch.undo()
+        store.close()
+
+    # Part B: A genuine StaleAttemptError on one attempt is isolated (retried cleanly) without crashing other tasks
+    store2, run_dir2, _, cfg2, skills2, broker2 = _setup_workspace(tmp_path / "stale", ["tenant-idor"])
+    try:
+        _confirm_tenant_conventions(store2)
+        units = store2.list_units(skill_id="tenant-idor")
+        u_preview = next(u for u in units if u.applicable and "previewTitle" in u.prefilter["entry_symbol"])
+        u_member = next(u for u in units if u.applicable and "memberTitle" in u.prefilter["entry_symbol"])
+        for u in units:
+            if u.id not in (u_preview.id, u_member.id):
+                store2.update_unit_state(u.id, m.UnitStatus.not_applicable)
+
+        tc2 = broker2.invoke("q.filters", {}, attempt_ref="human")
+
+        def responder(req: AgentRequest) -> dict:
+            if "previewTitle" in req.context["target_symbol"]:
+                return _preview_valid_output(tc2.tool_call_id)
+            return _member_safe_output(tc2.tool_call_id)
+
+        mock2 = MockAgentAdapter({"analyze": [responder, responder, responder]})
+        cfg2.concurrency["agents"] = 1
+        sched2 = BlackboardScheduler(store2, run_dir2, cfg2, skills2, {"default": mock2}, broker2)
+
+        orig_commit = sched2.check_idempotent_commit
+        stale_once = {"done": False}
+
+        def flaky_commit(conn_store, task_id, attempt_no, payload, **kw):
+            if not stale_once["done"]:
+                stale_once["done"] = True
+                raise StaleAttemptError(f"attempt {task_id}#{attempt_no} lease expired (simulated)")
+            return orig_commit(conn_store, task_id, attempt_no, payload, **kw)
+
+        monkeypatch.setattr(sched2, "check_idempotent_commit", flaky_commit)
+        summary2 = sched2.run()
+        assert stale_once["done"] is True
+        assert summary2.units_complete == 2 and summary2.tasks_succeeded == 2
+    finally:
+        store2.close()

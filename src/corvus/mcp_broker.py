@@ -106,9 +106,16 @@ class ToolBroker:
                     raise ValueError(f"duplicate tool operation: {operation.name}")
                 self._operations[operation.name] = adapter, operation
         run.store.get_run(run.run_id)
-        with run.store.transaction() as connection:
-            for table in (_TOKEN_TABLE, _QUOTA_TABLE, _CACHE_TABLE):
-                connection.execute(table)
+        existing = {
+            row[0] for row in run.store.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('mcp_attempt_tokens', 'mcp_attempt_usage', 'mcp_result_cache')"
+            ).fetchall()
+        }
+        if len(existing) < 3:
+            with run.store.transaction(immediate=True) as connection:
+                for table in (_TOKEN_TABLE, _QUOTA_TABLE, _CACHE_TABLE):
+                    connection.execute(table)
 
     def _operation_allowed(self, spec: OperationSpec) -> bool:
         return spec.read_only and (self.allowed_operations is None or spec.name in self.allowed_operations)
@@ -184,7 +191,7 @@ class ToolBroker:
             )
 
     def revoke_attempt_token(self, token: str) -> None:
-        with self.run.store.transaction() as connection:
+        with self.run.store.transaction(immediate=True) as connection:
             connection.execute(
                 "DELETE FROM mcp_attempt_tokens WHERE digest = ? AND run_id = ?",
                 (_token_digest(token), self.run.run_id),
@@ -282,7 +289,12 @@ class ToolBroker:
             full = cached["output_text"] if cached is not None else adapter.call(self.run, op, arguments).text
         except (ValueError, OSError) as error:
             # Keep OS paths out of the result. A failed operation cannot serve as evidence.
-            detail = "could not read the snapshot path" if isinstance(error, OSError) else str(error)
+            if isinstance(error, FileNotFoundError):
+                detail = "snapshot path does not exist (try path='.' with an optional glob)"
+            elif isinstance(error, OSError):
+                detail = "could not read the snapshot path"
+            else:
+                detail = str(error)
             return self._finish(record, started, error=detail)
         try:
             output = truncate_and_persist(full, self.run.toolcalls_dir, cursor=cursor)
@@ -291,7 +303,7 @@ class ToolBroker:
 
         record.result_sha256 = sha256(full.encode("utf-8")).hexdigest()
         record.cache_hit = cached is not None
-        with store.transaction():
+        with store.transaction(immediate=True):
             if spec.cacheable and cached is None:
                 store.conn.execute("INSERT OR IGNORE INTO mcp_result_cache VALUES (?, ?, ?, ?, ?, ?)", (*key, full))
             return self._finish(record, started, output)

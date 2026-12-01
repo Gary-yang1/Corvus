@@ -59,7 +59,7 @@ def test_schema_wal_and_pragmas(store, tmp_path):
     assert EXPECTED_TABLES <= tables
     assert store.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert store.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-    assert store.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    assert store.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
     store.init_schema()  # idempotent
     # foreign keys are enforced: unit pointing at unknown target is rejected
     with pytest.raises(sqlite3.IntegrityError):

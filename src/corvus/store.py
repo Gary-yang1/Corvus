@@ -230,11 +230,13 @@ def _decode(cls: type[M], row: sqlite3.Row) -> M:
 class BlackboardStore:
     def __init__(self, db_path: Path | str):
         self.db_path = Path(db_path)
-        self.conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=5.0)
+        self.conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=30000")
         self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.execute("PRAGMA busy_timeout=5000")
+        mode = self.conn.execute("PRAGMA journal_mode").fetchone()
+        if not mode or str(mode[0]).lower() != "wal":
+            self.conn.execute("PRAGMA journal_mode=WAL")
 
     def close(self) -> None:
         self.conn.close()
@@ -275,7 +277,7 @@ class BlackboardStore:
             sql += f" ON CONFLICT ({','.join(conflict)}) DO " + (
                 "UPDATE SET " + ",".join(f"{c}=excluded.{c}" for c in updates) if updates else "NOTHING"
             )
-        with self.transaction():
+        with self.transaction(immediate=True):
             self.conn.executemany(sql, [[r[c] for c in cols] for r in rows])
 
     def _select(self, cls: type[M], sql: str, params: tuple | list = ()) -> list[M]:
@@ -284,7 +286,7 @@ class BlackboardStore:
     def _update(self, table: str, where: str, params: tuple, **fields: Any) -> None:
         fields = {k: v for k, v in fields.items() if v is not None}
         sets = ",".join(f"{k}=?" for k in fields)
-        with self.transaction():
+        with self.transaction(immediate=True):
             cur = self.conn.execute(f"UPDATE {table} SET {sets} WHERE {where}", (*fields.values(), *params))
         if cur.rowcount == 0:
             raise KeyError(f"{table}: no row matches {where} {params}")

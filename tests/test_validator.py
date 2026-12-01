@@ -690,3 +690,43 @@ def test_path_root_keys_and_hypothesis_scoring():
     s_reloc = compute_hypothesis_score(hyp_low_conf, [mk_ev("e1", relocated=True), mk_ev("e2"), mk_ev("e3")])
     s_disputed = compute_hypothesis_score(hyp_low_conf, evs_3, summary_disputed=True)
     assert s_reloc < s3 and s_disputed < s3
+
+
+def test_relevance_context_avoids_pydantic_full_table_scans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Relevance check uses indexed SQL on symbols(path) and reuses RelevanceContext across evidence items."""
+    from corvus.indexer.query import build_index
+    from corvus.prefilter import generate_and_prefilter_units
+    from corvus.skills import discover_skills
+    from corvus.validator import build_relevance_context, check_relevance
+
+    root = Path(__file__).resolve().parents[1]
+    sample_dir = root / "examples" / "sample"
+    with BlackboardStore(tmp_path / "run.db") as store:
+        store.init_schema()
+        store.create_project(m.Project(id="p1", repo_identity="demo/sample", created_at="2026-12-01T00:00:00Z"))
+        store.create_run(m.AuditRun(id="run_001", project_id="p1"))
+        build_index(store, "run_001", sample_dir)
+        skills = list(discover_skills(root / "skills", enabled=["tenant-idor"]).values())
+        generate_and_prefilter_units(store, "run_001", skills)
+        preview = next(
+            u for u in store.list_units(skill_id="tenant-idor")
+            if u.applicable and "previewTitle" in u.prefilter["entry_symbol"]
+        )
+
+        # Ensure neither list_edges() nor list_symbols() Pydantic full scans are called
+        monkeypatch.setattr(store, "list_edges", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("list_edges called")))
+        monkeypatch.setattr(store, "list_symbols", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("list_symbols called")))
+
+        ctx = build_relevance_context(store, preview.id)
+        in_path = EvidenceInput(
+            id="e1", kind="code",
+            path="src/main/java/demo/cards/CardQueries.java",
+            start_line=1, end_line=40, quote="previewTitle",
+        )
+        unrelated = EvidenceInput(
+            id="e2", kind="code",
+            path="src/main/java/demo/ops/ShellRunner.java",
+            start_line=1, end_line=25, quote="runShell",
+        )
+        assert check_relevance(store, preview.id, in_path, relevance_ctx=ctx) is True
+        assert check_relevance(store, preview.id, unrelated, relevance_ctx=ctx) is False

@@ -13,8 +13,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
+import logging
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 from .agents.base import AgentAdapter, AgentRequest, AgentResponse
@@ -50,7 +52,16 @@ from .planner import PlanEstimate, build_plan
 from .scoring import compute_hypothesis_score, compute_path_key, compute_root_key
 from .store import BlackboardStore
 from .tools.protocol import RunContext
-from .validator import EvidenceInput, Rejection, VerifiedEvidence, derive_unit_status, verify_evidence
+from .validator import (
+    EvidenceInput,
+    Rejection,
+    VerifiedEvidence,
+    build_relevance_context,
+    derive_unit_status,
+    verify_evidence,
+)
+
+logger = logging.getLogger(__name__)
 
 _SCHEDULER_TABLES = (
     """
@@ -351,27 +362,61 @@ class BlackboardScheduler:
         token: str,
     ) -> tuple[threading.Event, threading.Thread]:
         stop = threading.Event()
+        token_digest = sha256(token.encode("utf-8")).hexdigest()
+
+        def renew_once(hb_store: BlackboardStore) -> bool:
+            """Atomically extend lease and MCP token; return False only if attempt ended or was superseded."""
+            new_lease = _iso(_utc_now() + timedelta(seconds=self.lease_ttl_s))
+            new_token_exp = time.time() + self.lease_ttl_s
+            with hb_store.transaction(immediate=True) as conn:
+                lease_row = conn.execute(
+                    "SELECT attempt_no FROM scheduler_leases WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if lease_row is None or int(lease_row["attempt_no"]) != attempt_no:
+                    return False
+                task_row = conn.execute(
+                    "SELECT status FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+                if task_row is None or task_row["status"] != TaskStatus.running:
+                    return False
+                conn.execute(
+                    "UPDATE scheduler_leases SET lease_until = ? WHERE task_id = ? AND attempt_no = ?",
+                    (new_lease, task_id, attempt_no),
+                )
+                conn.execute(
+                    "UPDATE mcp_attempt_tokens SET expires_at = ? WHERE digest = ? AND run_id = ?",
+                    (new_token_exp, token_digest, self.run_id),
+                )
+            return True
 
         def renew_loop() -> None:
-            while not stop.wait(self.renew_interval_s):
-                try:
-                    with BlackboardStore(self.db_path) as hb_store:
-                        new_lease = _iso(_utc_now() + timedelta(seconds=self.lease_ttl_s))
-                        with hb_store.transaction(immediate=True) as conn:
-                            row = conn.execute(
-                                "SELECT attempt_no FROM scheduler_leases WHERE task_id = ?",
-                                (task_id,),
-                            ).fetchone()
-                            if row is None or int(row["attempt_no"]) != attempt_no:
-                                return
-                            conn.execute(
-                                "UPDATE scheduler_leases SET lease_until = ? WHERE task_id = ?",
-                                (new_lease, task_id),
-                            )
-                        hb_broker = self._make_worker_broker(hb_store)
-                        hb_broker.renew_attempt_token(token, ttl_s=self.lease_ttl_s)
-                except Exception:
-                    return
+            hb_store: BlackboardStore | None = None
+            wait_s = self.renew_interval_s
+            try:
+                while not stop.wait(wait_s):
+                    try:
+                        if hb_store is None:
+                            hb_store = BlackboardStore(self.db_path)
+                        if not renew_once(hb_store):
+                            return
+                        wait_s = self.renew_interval_s
+                    except Exception as exc:
+                        logger.warning("lease heartbeat transient error for %s#%d: %s", task_id, attempt_no, exc)
+                        if hb_store is not None:
+                            try:
+                                hb_store.close()
+                            except Exception:
+                                pass
+                            hb_store = None
+                        wait_s = min(5.0, max(0.05, self.renew_interval_s / 2.0))
+            finally:
+                if hb_store is not None:
+                    try:
+                        hb_store.close()
+                    except Exception:
+                        pass
 
         thread = threading.Thread(target=renew_loop, name=f"lease-{task_id}#{attempt_no}", daemon=True)
         thread.start()
@@ -712,6 +757,10 @@ class BlackboardScheduler:
         items: list[EvidenceItem],
     ) -> tuple[list[tuple[EvidenceItem, VerifiedEvidence]], list[tuple[EvidenceItem, Rejection]]]:
         in_scope = self._in_scope_paths(w_store)
+        has_source_items = any(str(item.kind) != "tool" for item in items)
+        rel_ctx = build_relevance_context(
+            w_store, unit.id, closure_depth=self.config.prefilter.closure_depth,
+        ) if has_source_items else None
         verified: list[tuple[EvidenceItem, VerifiedEvidence]] = []
         rejected: list[tuple[EvidenceItem, Rejection]] = []
         for item in items:
@@ -722,6 +771,7 @@ class BlackboardScheduler:
                 EvidenceInput(**item.model_dump(mode="json")),
                 unit_id=unit.id,
                 in_scope_paths=in_scope,
+                relevance_ctx=rel_ctx,
             )
             if isinstance(res, Rejection):
                 rejected.append((item, res))
@@ -999,9 +1049,26 @@ class BlackboardScheduler:
             )
             return
 
-        idem_key, existing_receipt = self.check_idempotent_commit(
-            w_store, task.id, db_no, out.model_dump(mode="json"),
-        )
+        try:
+            idem_key, existing_receipt = self.check_idempotent_commit(
+                w_store, task.id, db_no, out.model_dump(mode="json"),
+            )
+        except StaleAttemptError as exc:
+            logger.warning("skipping commit for stale attempt %s#%d: %s", task.id, db_no, exc)
+            latest_task = w_store.get_task(task.id)
+            attempts = w_store.list_attempts(task.id)
+            latest_att = attempts[-1] if attempts else None
+            if (
+                latest_task.status == TaskStatus.running
+                and latest_att is not None
+                and latest_att.no == db_no
+                and latest_att.status == "running"
+            ):
+                self._handle_rejection_or_error(
+                    w_store, task, db_no, logical_no, role, model, f"stale attempt lease: {exc}",
+                    skill_id=skill.id, src_sym=src_sym, dst_sym=dst_sym, resp=resp,
+                )
+            return
         attempt_ref = f"{task.id}#{db_no}"
 
         if existing_receipt is None:
@@ -1259,9 +1326,26 @@ class BlackboardScheduler:
             )
             return
 
-        idem_key, existing_receipt = self.check_idempotent_commit(
-            w_store, task.id, db_no, out.model_dump(mode="json"),
-        )
+        try:
+            idem_key, existing_receipt = self.check_idempotent_commit(
+                w_store, task.id, db_no, out.model_dump(mode="json"),
+            )
+        except StaleAttemptError as exc:
+            logger.warning("skipping commit for stale attempt %s#%d: %s", task.id, db_no, exc)
+            latest_task = w_store.get_task(task.id)
+            attempts = w_store.list_attempts(task.id)
+            latest_att = attempts[-1] if attempts else None
+            if (
+                latest_task.status == TaskStatus.running
+                and latest_att is not None
+                and latest_att.no == db_no
+                and latest_att.status == "running"
+            ):
+                self._handle_rejection_or_error(
+                    w_store, task, db_no, logical_no, role, model, f"stale attempt lease: {exc}",
+                    skill_id=skill.id, src_sym=src_sym, dst_sym=dst_sym, resp=resp,
+                )
+            return
         attempt_ref = f"{task.id}#{db_no}"
 
         if existing_receipt is None:

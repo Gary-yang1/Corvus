@@ -10,6 +10,7 @@ import hashlib
 import re
 from collections import deque
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -511,17 +512,28 @@ def verify_tool_evidence(
 
 # ---------------------------------------------------------------- relevance check
 
+@dataclass(frozen=True)
+class RelevanceContext:
+    """Precomputed unit relevance scope reused across all evidence items in one attempt."""
+
+    unit_id: str
+    relevant_symbols: frozenset[str]
+    relevant_paths: frozenset[str]
+    conv_evidences: tuple[EvidenceRecord, ...]
+
+
 def _collect_unit_closure(store: BlackboardStore, seed_symbols: set[str], max_depth: int) -> set[str]:
     """Compute forward and backward directed closures separately to avoid sibling-entry leakage."""
-    edges = store.list_edges()
+    if not seed_symbols:
+        return set()
     fwd: dict[str, list[str]] = {}
     bwd: dict[str, list[str]] = {}
-    for e in edges:
-        fwd.setdefault(e.src, []).append(e.dst)
-        bwd.setdefault(e.dst, []).append(e.src)
+    for src, dst, kind in store.conn.execute("SELECT src, dst, kind FROM edges"):
+        fwd.setdefault(src, []).append(dst)
+        bwd.setdefault(dst, []).append(src)
         # Allow forward reachability through interface -> implementation edges stored as Impl->Interface.
-        if e.kind in ("impl", "implements"):
-            fwd.setdefault(e.dst, []).append(e.src)
+        if kind in ("impl", "implements"):
+            fwd.setdefault(dst, []).append(src)
 
     def bfs(adj: dict[str, list[str]]) -> set[str]:
         visited = set(seed_symbols)
@@ -539,33 +551,14 @@ def _collect_unit_closure(store: BlackboardStore, seed_symbols: set[str], max_de
     return bfs(fwd) | bfs(bwd)
 
 
-def check_relevance(
+def build_relevance_context(
     store: BlackboardStore,
     unit_id: str,
-    ev: VerifiedEvidence | EvidenceRecord | EvidenceInput,
     *,
     extra_symbols: Iterable[str] = (),
     closure_depth: int = 12,
-) -> bool:
-    """Check whether code/config evidence overlaps the unit's relevant scope (docs/data-model.md §4.1).
-
-    Relevant iff evidence overlaps at least one of:
-    1. Symbols on the unit's forward/backward call closure (entry, callees, sanitizers, sink, callers);
-    2. Recognized global controls (`TargetSymbol` with `target_kind='config'`);
-    3. Symbols/files referenced by confirmed `Convention`s or valid `SharedFact`s;
-    4. Build dependency manifests or application config files.
-    """
-    if str(ev.kind) in (EvidenceKind.tool, EvidenceKind.runtime):
-        return True
-    if not ev.path:
-        return False
-
-    ev_path = _normalize_rel_path(ev.path)
-
-    # 4. Build dependency manifests or application config files
-    if _is_config_or_dep_file(ev_path):
-        return True
-
+) -> RelevanceContext:
+    """Build unit call-closure + global control/shared-fact/convention scope once per unit."""
     unit = store.get_unit(unit_id)
     targets = store.list_targets()
     target = next((t for t in targets if t.id == unit.target_id), None)
@@ -605,53 +598,80 @@ def check_relevance(
                 relevant_symbols.add(f"java:{val}")
         conv_ev_ids.extend(conv.evidence_ids)
 
-    if ev_path in relevant_paths:
+    conv_evidences = tuple(
+        cev for cev in (store.list_evidence(conv_ev_ids) if conv_ev_ids else ())
+        if cev.status != "rejected" and cev.path
+    )
+    return RelevanceContext(
+        unit_id=unit_id,
+        relevant_symbols=frozenset(relevant_symbols),
+        relevant_paths=frozenset(relevant_paths),
+        conv_evidences=conv_evidences,
+    )
+
+
+def check_relevance(
+    store: BlackboardStore,
+    unit_id: str,
+    ev: VerifiedEvidence | EvidenceRecord | EvidenceInput,
+    *,
+    extra_symbols: Iterable[str] = (),
+    closure_depth: int = 12,
+    relevance_ctx: RelevanceContext | None = None,
+) -> bool:
+    """Check whether code/config evidence overlaps the unit's relevant scope (docs/data-model.md §4.1).
+
+    Relevant iff evidence overlaps at least one of:
+    1. Symbols on the unit's forward/backward call closure (entry, callees, sanitizers, sink, callers);
+    2. Recognized global controls (`TargetSymbol` with `target_kind='config'`);
+    3. Symbols/files referenced by confirmed `Convention`s or valid `SharedFact`s;
+    4. Build dependency manifests or application config files.
+    """
+    if str(ev.kind) in (EvidenceKind.tool, EvidenceKind.runtime):
+        return True
+    if not ev.path:
+        return False
+
+    ev_path = _normalize_rel_path(ev.path)
+
+    # 4. Build dependency manifests or application config files
+    if _is_config_or_dep_file(ev_path):
+        return True
+
+    ctx = relevance_ctx if (relevance_ctx is not None and relevance_ctx.unit_id == unit_id and not extra_symbols) else (
+        build_relevance_context(store, unit_id, extra_symbols=extra_symbols, closure_depth=closure_depth)
+    )
+
+    if ev_path in ctx.relevant_paths:
         return True
 
     # Check overlap against confirmed convention evidence anchors
-    if conv_ev_ids:
-        for cev in store.list_evidence(conv_ev_ids):
-            if cev.status == "rejected" or not cev.path:
-                continue
-            if _normalize_rel_path(cev.path) != ev_path:
-                continue
-            if (
-                ev.start_line is None
-                or ev.end_line is None
-                or cev.start_line is None
-                or cev.end_line is None
-                or (ev.start_line <= cev.end_line and ev.end_line >= cev.start_line)
-            ):
-                return True
-
-    # Check overlap against relevant symbols and indexed config/dep symbols
-    symbols_by_id = {s.id: s for s in store.list_symbols()}
-    for sid in relevant_symbols:
-        sym = symbols_by_id.get(sid)
-        if sym is None or not sym.path:
-            continue
-        if _normalize_rel_path(sym.path) != ev_path:
+    for cev in ctx.conv_evidences:
+        if _normalize_rel_path(cev.path or "") != ev_path:
             continue
         if (
-            sym.start_line is None
-            or sym.end_line is None
-            or ev.start_line is None
+            ev.start_line is None
             or ev.end_line is None
-            or (ev.start_line <= sym.end_line and ev.end_line >= sym.start_line)
+            or cev.start_line is None
+            or cev.end_line is None
+            or (ev.start_line <= cev.end_line and ev.end_line >= cev.start_line)
         ):
             return True
 
-    for sym in symbols_by_id.values():
-        if sym.kind not in ("config", "dep") or not sym.path:
-            continue
-        if _normalize_rel_path(sym.path) != ev_path:
+    # Check overlap against relevant symbols and indexed config/dep symbols via idx_symbols_path
+    rows = store.conn.execute(
+        "SELECT id, kind, start_line, end_line FROM symbols WHERE path IN (?, ?, ?)",
+        (ev_path, f"./{ev_path}", ev_path.replace("/", "\\")),
+    ).fetchall()
+    for sid, kind, start_line, end_line in rows:
+        if sid not in ctx.relevant_symbols and kind not in ("config", "dep"):
             continue
         if (
-            sym.start_line is None
-            or sym.end_line is None
+            start_line is None
+            or end_line is None
             or ev.start_line is None
             or ev.end_line is None
-            or (ev.start_line <= sym.end_line and ev.end_line >= sym.start_line)
+            or (ev.start_line <= end_line and ev.end_line >= start_line)
         ):
             return True
 
@@ -667,6 +687,7 @@ def verify_evidence(
     unit_id: str | None = None,
     in_scope_paths: set[str] | None = None,
     extra_symbols: Iterable[str] = (),
+    relevance_ctx: RelevanceContext | None = None,
 ) -> VerifiedEvidence | Rejection:
     """Unified entry point to verify code, config, or tool evidence (and check relevance for a unit)."""
     if str(ev.kind) == EvidenceKind.tool:
@@ -675,7 +696,9 @@ def verify_evidence(
     if isinstance(result, Rejection):
         return result
     if unit_id is not None:
-        result.relevant = check_relevance(store, unit_id, result, extra_symbols=extra_symbols)
+        result.relevant = check_relevance(
+            store, unit_id, result, extra_symbols=extra_symbols, relevance_ctx=relevance_ctx,
+        )
     return result
 
 
