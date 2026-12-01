@@ -15,9 +15,13 @@ Every command resolves the run directory from `--workspace` (a run dir, or a wor
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
+import stat
 import sys
 import threading
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -55,8 +59,28 @@ WorkspaceOpt = typer.Option(None, "--workspace", "-w", help="Run directory or wo
 # ---------------------------------------------------------------- workspace helpers
 
 def _fail(message: str, code: int = 1):
-    console.print(f"[red]✗ {message}[/red]", soft_wrap=True)
+    console.print(f"[red]✗ {escape(message)}[/red]", soft_wrap=True)
     raise typer.Exit(code)
+
+
+def _archive_project_id(archive_path: Path) -> str:
+    """Stable project id for versioned JAR/WAR filenames (e.g. app-1.0.jar & app-2.0.jar -> P-app)."""
+    stem = re.sub(r"-(?:v?\d[0-9A-Za-z._-]*|SNAPSHOT)$", "", archive_path.stem, flags=re.I)
+    return f"P-{stem or archive_path.stem}"
+
+
+def _rmtree_readonly(path: Path) -> None:
+    if not path.exists():
+        return
+
+    def _on_error(func, target, _exc_info):
+        try:
+            os.chmod(target, stat.S_IRWXU)
+            func(target)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=_on_error)
 
 
 def resolve_run_dir(workspace: Path | None) -> Path:
@@ -156,22 +180,51 @@ def skills_show(skill_id: str, custom_dir: Optional[Path] = typer.Option(None)):
 
 @app.command()
 def init(
-    repo: Path = typer.Argument(..., exists=True, file_okay=False, help="Source repository to audit"),
+    repo: Path = typer.Argument(..., exists=True, file_okay=True, dir_okay=True,
+                                help="Source repository directory or standalone .jar/.war archive to audit"),
     commit: Optional[str] = typer.Option(None, help="Git ref to archive (git work trees only)"),
     skills: Optional[list[str]] = typer.Option(None, "--skills", help="Skill ids (repeatable); default all"),
     artifacts: Optional[list[Path]] = typer.Option(None, "--artifact", "-a", exists=True, dir_okay=False,
-                                                   help="JAR/WAR artifact to freeze (first=app, rest=dependency)"),
+                                                   help="JAR/WAR artifact to freeze (repo mode: first=app, rest=dependency; archive mode: all=dependency)"),
+    decompiler: Optional[Path] = typer.Option(None, "--decompiler", exists=True, dir_okay=False,
+                                              help="Path to Vineflower or CFR decompiler .jar (or set CORVUS_VINEFLOWER_JAR / CORVUS_CFR_JAR)"),
+    decompiler_engine: Optional[str] = typer.Option(None, "--decompiler-engine",
+                                                    help="Decompiler engine (vineflower or cfr; auto-detected from --decompiler filename when omitted)"),
+    packages: Optional[list[str]] = typer.Option(None, "--package", "-p",
+                                                 help="Archive mode: only decompile classes under this Java package prefix (repeatable, e.g. -p com.acme)"),
+    include_libs: Optional[list[str]] = typer.Option(None, "--include-lib",
+                                                     help="Archive mode: also decompile nested BOOT-INF/lib or WEB-INF/lib jars matching glob (repeatable)"),
     jdk: Optional[str] = typer.Option(None, "--jdk", help="Target JDK home path, named profile, or version (e.g. 8, 17, /path/to/jdk)"),
     base: Optional[str] = typer.Option(None, help="Baseline run dir (or 'latest') for incremental audit"),
     workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Workspace dir (default ./.corvus)"),
     custom_dir: Optional[Path] = typer.Option(None, help="Custom SKILL.md directory"),
 ):
-    """Freeze snapshot, load skills, build index, prefilter, write corvus.yaml."""
-    from .artifacts import register_artifact
+    """Freeze snapshot (from a repo or a standalone .jar/.war), load skills, build index, prefilter, write corvus.yaml."""
+    from .artifacts import (ARCHIVE_SUFFIXES, _class_path, _class_roots, freeze_archive_snapshot,
+                            frozen_artifact_path, register_artifact)
     from .indexer.query import build_index
     from .prefilter import generate_and_prefilter_units
     from .snapshot import freeze_skills_snapshot, freeze_source_snapshot
     from .tools import DecompilerAdapter, RunContext
+    from .tools.decompiler import SOURCE_ENGINES, infer_decompiler_engine
+
+    target_path = repo.resolve()
+    is_archive = target_path.is_file()
+    if is_archive:
+        if target_path.suffix.lower() not in ARCHIVE_SUFFIXES:
+            _fail(f"unsupported file target: {target_path.name} (expected a source directory or a .jar/.war archive)")
+        if not zipfile.is_zipfile(target_path):
+            _fail(f"invalid archive (not a valid ZIP/JAR/WAR file): {target_path}")
+        if commit:
+            _fail("--commit is only supported for git repositories, not .jar/.war archives")
+    elif packages or include_libs:
+        _fail("--package and --include-lib are only supported when auditing a .jar/.war archive")
+
+    normalized_engine: str | None = None
+    if decompiler_engine is not None:
+        normalized_engine = decompiler_engine.strip().lower()
+        if normalized_engine not in SOURCE_ENGINES:
+            _fail(f"unknown --decompiler-engine {decompiler_engine!r} (expected one of {', '.join(SOURCE_ENGINES)})")
 
     ws = Path(workspace or DEFAULT_WORKSPACE)
     ws.mkdir(parents=True, exist_ok=True)
@@ -182,61 +235,154 @@ def init(
     run_id = run_dir.name
     selected = list(_skills_source(str(custom_dir) if custom_dir else None, enabled=skills or None).values())
 
-    cfg = default_config(repo=str(repo.resolve()), commit=commit or "", skills=[f"{s.id}@{s.version}" for s in selected],
+    cfg = default_config(repo=str(target_path), commit=commit or "", skills=[f"{s.id}@{s.version}" for s in selected],
                          base_run=str(base_dir) if base_dir else None, jdk=jdk)
     if custom_dir:
         cfg.skills.custom_dir = str(custom_dir)
-    if artifacts:
+
+    decompiler_cfg = dict(cfg.tools.get("decompiler", {}))
+    if decompiler is not None:
+        chosen = normalized_engine or infer_decompiler_engine(decompiler)
+        decompiler_cfg["engines"] = [chosen] + [e for e in SOURCE_ENGINES if e != chosen]
+        decompiler_cfg[f"{chosen}_jar"] = str(decompiler.resolve())
+        normalized_engine = chosen
+    else:
+        env_jars = {
+            eng: str(Path(val).resolve())
+            for eng in SOURCE_ENGINES
+            if (val := os.environ.get(f"CORVUS_{eng.upper()}_JAR"))
+        }
+        if normalized_engine is not None:
+            decompiler_cfg["engines"] = [normalized_engine]
+        for eng, jar_path in env_jars.items():
+            decompiler_cfg.setdefault(f"{eng}_jar", jar_path)
+        if env_jars and "engines" not in decompiler_cfg:
+            decompiler_cfg["engines"] = [eng for eng in SOURCE_ENGINES if eng in env_jars]
+    if decompiler_cfg:
+        cfg.tools["decompiler"] = decompiler_cfg
+
+    if is_archive:
+        cfg.source.scope = {"include": ["**"], "exclude": []}
+        cfg.artifacts = [ArtifactConfig(path=str(target_path), role="app", in_scope=True)] + [
+            ArtifactConfig(path=str(p.resolve()), role="dependency", in_scope=True)
+            for p in (artifacts or [])
+        ]
+    elif artifacts:
         cfg.artifacts = [
             ArtifactConfig(path=str(p.resolve()), role="app" if idx == 0 else "dependency", in_scope=True)
             for idx, p in enumerate(artifacts)
         ]
-    run_dir.mkdir(parents=True)
-    save_config(cfg, run_dir / "corvus.yaml")
 
-    manifest, files = freeze_source_snapshot(repo, run_dir / "src", commit=commit,
-                                             include=cfg.source.scope.get("include"),
-                                             exclude=cfg.source.scope.get("exclude"))
-    lock = freeze_skills_snapshot(selected, run_dir / "skills")
-    frozen = list(_frozen_skills(lock).values())
+    try:
+        resolved_jdk = resolve_jdk(cfg)
+    except ValueError as exc:
+        _fail(str(exc))
 
-    resolved_jdk = resolve_jdk(cfg)
+    decompiler_adapter = DecompilerAdapter.from_config(cfg)
+    if is_archive:
+        with zipfile.ZipFile(target_path) as probe_archive:
+            probe_names = probe_archive.namelist()
+            probe_roots = _class_roots(probe_names)
+            has_classes = any(_class_path(name, probe_roots) is not None for name in probe_names) or bool(include_libs)
+        if has_classes:
+            try:
+                decompiler_adapter._engine(normalized_engine)
+            except ValueError as exc:
+                _fail(
+                    f"auditing a .jar/.war archive requires a Java decompiler (Vineflower or CFR) and `java`: {exc}. "
+                    "Pass --decompiler /path/to/vineflower.jar (or cfr.jar), or set CORVUS_VINEFLOWER_JAR / CORVUS_CFR_JAR."
+                )
+
+    archive_stats = None
     registered_artifacts = []
     decompile_note = ""
-    with BlackboardStore(run_dir / "run.db") as store:
-        store.init_schema()
-        project_id = f"P-{repo.resolve().name}"
-        store.create_project(Project(id=project_id, repo_identity=str(repo.resolve()),
-                                     created_at=datetime.now(timezone.utc).isoformat(timespec="seconds")))
-        store.create_run(AuditRun(id=run_id, project_id=project_id, base_run_id=base_dir.name if base_dir else None,
-                                  commit_oid=commit or "", manifest_sha256=manifest, skills_lock=lock,
-                                  agents={k: v.model_dump() for k, v in cfg.agents.items()}, budget=dict(cfg.budget)))
-        store.upsert_files(files)
-        for idx, jar in enumerate(artifacts or []):
-            role = "app" if idx == 0 else "dependency"
-            art = register_artifact(store, run_id, jar, run_dir / "artifacts", role=role,
-                                    in_scope=True, src_root=run_dir / "src" if role == "app" else None,
-                                    javap=resolved_jdk.javap)
-            registered_artifacts.append(art)
-        if registered_artifacts:
-            prep = DecompilerAdapter.from_config(cfg).prepare(RunContext(store, run_id, run_dir / "src", run_dir))
-            decompile_note = prep.detail
-        summary = build_index(store, run_id, run_dir / "src")
-        units = generate_and_prefilter_units(store, run_id, frozen, closure_depth=cfg.prefilter.closure_depth)
-        inherited = None
-        if base_dir:
-            from .incremental import apply_incremental_inheritance
-            try:
-                with BlackboardStore(base_dir / "run.db") as base_store:
-                    inherited = apply_incremental_inheritance(store, run_id, base_store, base_dir.name, frozen,
-                                                              cur_config=cfg)
-            except ValueError as exc:
-                failed = exc
+    failed_incremental: Exception | None = None
+    try:
+        run_dir.mkdir(parents=True)
+        save_config(cfg, run_dir / "corvus.yaml")
+        lock = freeze_skills_snapshot(selected, run_dir / "skills")
+        frozen = list(_frozen_skills(lock).values())
+
+        if not is_archive:
+            manifest, files = freeze_source_snapshot(target_path, run_dir / "src", commit=commit,
+                                                     include=cfg.source.scope.get("include"),
+                                                     exclude=cfg.source.scope.get("exclude"))
+        else:
+            manifest, files = "", []
+
+        with BlackboardStore(run_dir / "run.db") as store:
+            store.init_schema()
+            project_id = _archive_project_id(target_path) if is_archive else f"P-{target_path.name}"
+            store.create_project(Project(id=project_id, repo_identity=str(target_path),
+                                         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+            store.create_run(AuditRun(id=run_id, project_id=project_id, base_run_id=base_dir.name if base_dir else None,
+                                      commit_oid=commit or "", manifest_sha256=manifest, skills_lock=lock,
+                                      agents={k: v.model_dump() for k, v in cfg.agents.items()}, budget=dict(cfg.budget)))
+            if is_archive:
+                app_art = register_artifact(store, run_id, target_path, run_dir / "artifacts", role="app",
+                                            in_scope=True, src_root=None, javap=resolved_jdk.javap)
+                registered_artifacts.append(app_art)
+                for dep_jar in artifacts or []:
+                    dep_art = register_artifact(store, run_id, dep_jar, run_dir / "artifacts", role="dependency",
+                                                in_scope=True, src_root=None, javap=resolved_jdk.javap)
+                    registered_artifacts.append(dep_art)
+                extra_deps = [
+                    {**coord, "path": coord.get("path") or dep_art.filename}
+                    for dep_art in registered_artifacts[1:]
+                    for coord in dep_art.dependencies
+                ]
+                manifest, files, archive_stats = freeze_archive_snapshot(
+                    frozen_artifact_path(run_dir / "artifacts", app_art),
+                    run_dir / "src",
+                    decompiler_adapter,
+                    artifact=app_art,
+                    engine=normalized_engine,
+                    packages=packages,
+                    include_libs=include_libs,
+                    extra_dependencies=extra_deps,
+                )
+                store.upsert_files(files)
+                store.update_run_manifest(run_id, manifest, commit_oid=f"sha256:{app_art.sha256[:16]}")
+                decompile_note = (
+                    f"{archive_stats.layout} · {archive_stats.engine or 'none'}: "
+                    f"{archive_stats.decompiled_files} class file(s) decompiled, "
+                    f"{archive_stats.resource_files} resource(s), {archive_stats.dependency_count} dep(s)"
+                )
+                if archive_stats.included_lib_jars:
+                    decompile_note += f", {archive_stats.included_lib_jars} nested lib jar(s) included"
             else:
-                failed = None
-    if base_dir and failed is not None:
-        shutil.rmtree(run_dir)
-        _fail(f"incremental init against {base_dir.name} refused: {failed} (export its report first)")
+                store.upsert_files(files)
+                for idx, jar in enumerate(artifacts or []):
+                    role = "app" if idx == 0 else "dependency"
+                    art = register_artifact(store, run_id, jar, run_dir / "artifacts", role=role,
+                                            in_scope=True, src_root=run_dir / "src" if role == "app" else None,
+                                            javap=resolved_jdk.javap)
+                    registered_artifacts.append(art)
+                if registered_artifacts:
+                    prep = decompiler_adapter.prepare(RunContext(store, run_id, run_dir / "src", run_dir))
+                    decompile_note = prep.detail
+
+            summary = build_index(store, run_id, run_dir / "src")
+            units = generate_and_prefilter_units(store, run_id, frozen, closure_depth=cfg.prefilter.closure_depth)
+            inherited = None
+            if base_dir:
+                from .incremental import apply_incremental_inheritance
+                try:
+                    with BlackboardStore(base_dir / "run.db") as base_store:
+                        inherited = apply_incremental_inheritance(store, run_id, base_store, base_dir.name, frozen,
+                                                                  cur_config=cfg)
+                except ValueError as exc:
+                    failed_incremental = exc
+    except typer.Exit:
+        _rmtree_readonly(run_dir)
+        raise
+    except Exception as exc:
+        _rmtree_readonly(run_dir)
+        _fail(f"init failed: {exc}")
+
+    if base_dir and failed_incremental is not None:
+        _rmtree_readonly(run_dir)
+        _fail(f"incremental init against {base_dir.name} refused: {failed_incremental} (export its report first)")
     (ws / "current").write_text(run_id, encoding="utf-8")
 
     retained = sum(1 for u in units if u.applicable and u.status != UnitStatus.not_applicable)
@@ -248,6 +394,11 @@ def init(
         console.print(f"  jdk: {jdk_ver} · {resolved_jdk.home or resolved_jdk.java} ({resolved_jdk.source})")
     if registered_artifacts:
         console.print(f"  artifacts: {len(registered_artifacts)} registered · {decompile_note}")
+    if archive_stats is not None and archive_stats.own_classes == 0 and archive_stats.included_lib_jars == 0:
+        console.print(
+            "  [yellow]warning:[/yellow] 0 own classes found in archive class roots; "
+            "if business classes live in BOOT-INF/lib or WEB-INF/lib, re-run with --include-lib '<pattern>.jar'"
+        )
     console.print(f"  index: {summary.symbols} symbols · {summary.edges} edges · {summary.targets} targets")
     console.print(f"  prefilter: {len(units)} units · {retained} retained · {len(units) - retained} excluded")
     if inherited is not None:
@@ -1057,6 +1208,8 @@ def tools_doctor(workspace: Optional[Path] = WorkspaceOpt):
         cfg = load_config(resolve_run_dir(workspace) / "corvus.yaml")
     elif (Path.cwd() / "corvus.yaml").is_file():
         cfg = load_config(Path.cwd() / "corvus.yaml")
+    elif (DEFAULT_WORKSPACE / "current").is_file():
+        cfg = load_config(resolve_run_dir(DEFAULT_WORKSPACE) / "corvus.yaml")
     try:
         resolved = resolve_jdk(cfg)
         jdk_err = None

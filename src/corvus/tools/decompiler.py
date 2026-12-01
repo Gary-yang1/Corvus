@@ -35,6 +35,14 @@ from .protocol import OperationSpec, PrepareResult, RunContext, ToolHealth, Tool
 SOURCE_ENGINES = ("vineflower", "cfr")               # default first, fallback second
 ENGINE_SUFFIX = {"vineflower": ".java", "cfr": ".java", "javap": ".javap"}
 DECOMPILED_DIR = "decompiled"
+
+
+def infer_decompiler_engine(jar_path: Path | str) -> str:
+    """Infer decompiler engine name ('cfr' or 'vineflower') from a jar filename."""
+    name = Path(jar_path).name.lower()
+    if "cfr" in name:
+        return "cfr"
+    return "vineflower"
 _JAVAP_OPTIONS = ("-J-Duser.language=en", "-J-Dfile.encoding=UTF-8")   # stable messages and charset
 _HEADER = re.compile(r"^  \S.*\(.*\);$")            # method declaration in a javap listing
 
@@ -180,17 +188,21 @@ class DecompilerAdapter:
         """From `corvus.yaml`: `jdk.*` and `tools.decompiler.{engines, <engine>_jar, jdk, java_home, java, javap}`.
 
         A jar path may also come from the environment variable `CORVUS_<ENGINE>_JAR`.
+        When `tools.decompiler.engines` is omitted, both built-in source engines
+        (`vineflower`, `cfr`) are checked so env vars work without manual YAML edits.
         """
         decompiler = config.tools.get("decompiler", {})
-        names = decompiler.get("engines", [])
+        explicit = "engines" in decompiler and decompiler.get("engines") is not None
+        names = list(decompiler["engines"]) if explicit else list(SOURCE_ENGINES)
         engines = {
             name: jar for name in names
             if (jar := decompiler.get(f"{name}_jar") or os.environ.get(f"CORVUS_{name.upper()}_JAR"))
         }
         resolved = resolve_jdk(config, tool_cfg=decompiler)
+        default_engine = names[0] if (explicit and names) else next((n for n in names if n in engines), None)
         return cls(
             engines,
-            default_engine=names[0] if names else None,
+            default_engine=default_engine,
             java=resolved.java,
             javap=resolved.javap,
             java_home=resolved.home,
@@ -349,6 +361,22 @@ class DecompilerAdapter:
             raise ValueError(f"{engine} exited with status {result.returncode}: {tail}")
         return result
 
+    def decompile_classes(
+        self, classes: dict[str, bytes], *, engine: str | None = None,
+    ) -> tuple[str, str, dict[str, bytes]]:
+        """Decompile a batch of `{class_path: bytes}` to `{rel_java_path: bytes}`.
+
+        Returns `(engine, engine_version, outputs)`. Raises `ValueError` when no source
+        decompiler engine (`vineflower` / `cfr`) is ready or `engine` is not a source engine.
+        """
+        if engine is not None and engine not in SOURCE_ENGINES:
+            raise ValueError(f"expected a source decompiler engine ({', '.join(SOURCE_ENGINES)}), got {engine!r}")
+        selected = self._engine(engine)
+        if selected not in SOURCE_ENGINES:
+            raise ValueError(f"expected a source decompiler engine ({', '.join(SOURCE_ENGINES)}), got {selected!r}")
+        outputs = self._run(selected, classes) if classes else {}
+        return selected, self._engine_version(selected), outputs
+
     def _run(self, engine: str, classes: dict[str, bytes]) -> dict[str, bytes]:
         """Decompile `{class path: bytes}`; return `{class path without .class, plus suffix: bytes}`."""
         if engine == "javap":
@@ -362,12 +390,28 @@ class DecompilerAdapter:
                 jar.writestr(path, data)
         with tempfile.TemporaryDirectory() as tmp:
             source, out = Path(tmp) / "classes.jar", Path(tmp) / "out"
+            out.mkdir(parents=True, exist_ok=True)
             source.write_bytes(staged.getvalue())
             command = [self.java, "-Dfile.encoding=UTF-8", "-jar", str(self.engines[engine]), str(source)]
             command += ["--outputdir", str(out)] if engine == "cfr" else [str(out)]
             self._execute(command, engine)
-            return {file.relative_to(out).as_posix(): file.read_bytes()
-                    for file in sorted(out.rglob("*.java")) if file.is_file()}
+            outputs = {
+                file.relative_to(out).as_posix(): file.read_bytes()
+                for file in sorted(out.rglob("*.java")) if file.is_file()
+            }
+            if not outputs:
+                # Fernflower / Vineflower legacy-saving mode writes `<out>/classes.jar` instead of loose files.
+                for archive_file in sorted(out.iterdir()):
+                    if archive_file.is_file() and archive_file.suffix.lower() in (".jar", ".zip"):
+                        with zipfile.ZipFile(archive_file) as result_jar:
+                            for info in sorted(result_jar.infolist(), key=lambda i: i.filename):
+                                if info.is_dir() or not info.filename.endswith(".java"):
+                                    continue
+                                parts = PurePosixPath(info.filename).parts
+                                if any(part in ("", ".", "..", "/") for part in parts) or info.filename.startswith("/"):
+                                    continue
+                                outputs[PurePosixPath(*parts).as_posix()] = result_jar.read(info)
+            return outputs
 
     def _javap(self, data: bytes, path: str) -> str:
         with tempfile.TemporaryDirectory() as tmp:

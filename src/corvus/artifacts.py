@@ -8,6 +8,7 @@ the audited commit and corvus only inspects it. Everything here uses the standar
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import io
 import os
@@ -19,12 +20,15 @@ import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from typing import Any
+from xml.sax.saxutils import escape as _xml_escape
 import zipfile
 
 import tree_sitter_java
 from tree_sitter import Language, Parser
 
-from .models import Artifact, dep_symbol_id
+from .models import Artifact, SnapshotFile, dep_symbol_id
+from .snapshot import manifest_sha256
 from .store import BlackboardStore
 
 # Where a Spring Boot jar / a WAR keeps the application's own classes; a plain jar uses its root.
@@ -32,7 +36,20 @@ CLASSPATH_ROOTS = ("BOOT-INF/classes/", "WEB-INF/classes/")
 ARCHIVE_SUFFIXES = (".jar", ".war")
 # A nested jar is the largest entry a sane artifact holds; anything bigger is treated as a zip bomb.
 MAX_ENTRY_BYTES = 256 * 1024 * 1024
+# Text configuration/XML/web resource entries larger than 2 MiB are skipped during archive extraction.
+MAX_RESOURCE_BYTES = 2 * 1024 * 1024
 JAVAP_TIMEOUT_S = 60.0
+
+_RESOURCE_EXTENSIONS = frozenset({
+    ".xml", ".yml", ".yaml", ".properties", ".conf", ".cfg", ".ini",
+    ".sql", ".graphql", ".graphqls", ".factories", ".imports",
+})
+_WEB_EXTENSIONS = frozenset({
+    ".xml", ".yml", ".yaml", ".properties", ".jsp", ".jspx", ".tld",
+})
+_MAVEN_DESCRIPTOR = re.compile(
+    r"^(?:BOOT-INF/classes/|WEB-INF/classes/)?(META-INF/maven/[^/]+/[^/]+/pom\.(?:xml|properties))$"
+)
 
 _POM_PROPERTIES = re.compile(
     r"(?:BOOT-INF/classes/|WEB-INF/classes/)?META-INF/maven/([^/]+)/([^/]+)/pom\.properties")
@@ -469,3 +486,419 @@ def check_source_artifact_consistency(
         "javap": tool is not None,
         "sampled_from": len(population),
     }
+
+
+# ---------------------------------------------------------------- archive-as-snapshot
+
+@dataclass(frozen=True)
+class ArchiveSnapshotStats:
+    """Summary of what was extracted and decompiled from a standalone JAR/WAR."""
+
+    layout: str                     # spring-boot-jar | war | plain-jar
+    engine: str                     # vineflower | cfr | ""
+    engine_version: str
+    own_classes: int
+    decompiled_files: int
+    included_lib_jars: int
+    resource_files: int
+    dependency_count: int
+    skipped_classes: int
+
+
+def detect_archive_layout(names: list[str], filename: str = "") -> str:
+    """Classify an archive as 'spring-boot-jar', 'war', or 'plain-jar'."""
+    if any(name.startswith("BOOT-INF/classes/") for name in names):
+        return "spring-boot-jar"
+    if any(name.startswith("WEB-INF/") for name in names) or filename.lower().endswith(".war"):
+        return "war"
+    return "plain-jar"
+
+
+def _safe_rel_path(raw: str) -> str | None:
+    cleaned = raw.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned or cleaned.startswith("/") or ":" in cleaned.split("/", 1)[0]:
+        return None
+    parts = cleaned.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def _normalize_package_prefixes(packages: list[str] | None) -> list[str]:
+    result: list[str] = []
+    for raw in packages or []:
+        cleaned = raw.strip().replace("/", ".")
+        while cleaned.endswith((".*", ".")):
+            cleaned = cleaned[:-2] if cleaned.endswith(".*") else cleaned[:-1]
+        if cleaned and cleaned not in result:
+            result.append(cleaned)
+    return result
+
+
+def _matches_packages(outer_fqcn: str, prefixes: list[str]) -> bool:
+    if not prefixes:
+        return True
+    return any(
+        outer_fqcn == prefix or outer_fqcn.startswith(prefix + ".") or outer_fqcn.startswith(prefix + "$")
+        for prefix in prefixes
+    )
+
+
+def _matches_lib_globs(container: str, patterns: list[str]) -> bool:
+    name = PurePosixPath(container).name
+    return any(fnmatch.fnmatchcase(name, pat) or fnmatch.fnmatchcase(container, pat) for pat in patterns)
+
+
+def _top_packages(entries: list[ClassEntry], limit: int = 8) -> list[str]:
+    counts: dict[str, int] = {}
+    for entry in entries:
+        if "$" in entry.fqcn:
+            continue
+        pkg = entry.outer.rpartition(".")[0]
+        if not pkg:
+            continue
+        short = ".".join(pkg.split(".")[:2])
+        counts[short] = counts.get(short, 0) + 1
+    return [pkg for pkg, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:limit]]
+
+
+def _resource_target_path(entry_name: str, roots: tuple[str, ...], layout: str) -> str | None:
+    safe = _safe_rel_path(entry_name)
+    if safe is None:
+        return None
+    if safe == "META-INF/MANIFEST.MF":
+        return "META-INF/MANIFEST.MF"
+    if match := _MAVEN_DESCRIPTOR.fullmatch(safe):
+        return match.group(1)
+    if safe == "META-INF/spring.factories" or (safe.startswith("META-INF/spring/") and safe.endswith(".imports")):
+        return safe
+    for root in roots:
+        if root and safe.startswith(root):
+            sub = safe[len(root):]
+            if not sub or sub.endswith((".class", ".java")):
+                return None
+            if sub == "META-INF/MANIFEST.MF":
+                return "src/main/resources/META-INF/MANIFEST.MF"
+            if PurePosixPath(sub).suffix.lower() in _RESOURCE_EXTENSIONS:
+                return f"src/main/resources/{sub}"
+            return None
+        if not root:
+            if safe.startswith(("META-INF/", "BOOT-INF/", "WEB-INF/")) or safe.endswith((".class", ".java")):
+                break
+            if PurePosixPath(safe).suffix.lower() in _RESOURCE_EXTENSIONS:
+                return f"src/main/resources/{safe}"
+    if safe.startswith("WEB-INF/") and not safe.startswith(("WEB-INF/classes/", "WEB-INF/lib/")):
+        if PurePosixPath(safe).suffix.lower() in _WEB_EXTENSIONS:
+            return f"src/main/webapp/{safe}"
+    if layout == "war" and not safe.startswith(("META-INF/", "WEB-INF/", "BOOT-INF/")):
+        if PurePosixPath(safe).suffix.lower() in {".jsp", ".jspx"}:
+            return f"src/main/webapp/{safe}"
+    return None
+
+
+def _embedded_java_target_path(entry_name: str, roots: tuple[str, ...]) -> str | None:
+    safe = _safe_rel_path(entry_name)
+    if safe is None or not safe.endswith(".java"):
+        return None
+    for root in roots:
+        if root and safe.startswith(root):
+            sub = safe[len(root):]
+            if sub and not sub.startswith("META-INF/"):
+                return f"src/main/java/{sub}"
+        elif not root and not safe.startswith(("META-INF/", "BOOT-INF/", "WEB-INF/")):
+            return f"src/main/java/{safe}"
+    return None
+
+
+def _xml_comment_safe(text: str) -> str:
+    return text.replace("--", "- -")
+
+
+def _render_archive_pom(
+    artifact: Artifact | None,
+    dependencies: list[dict[str, Any]],
+    extra_dependencies: list[dict[str, Any]] | None = None,
+) -> tuple[bytes | None, int]:
+    """Build a synthetic `pom.xml` capturing embedded library coordinates from the archive.
+
+    This ensures `index_config_dependencies`, `q.deps`, prefilter `dep_files`, and evidence
+    verification see the exact resolved runtime versions bundled in `BOOT-INF/lib`,
+    `WEB-INF/lib`, shaded `pom.properties`, and extra `--artifact` jars.
+    """
+    own_coords = [d for d in dependencies if not d.get("path")]
+    nested_coords = [d for d in dependencies if d.get("path")]
+    all_dep_entries: list[dict[str, Any]] = list(nested_coords)
+    # Shaded / uber JARs embed multiple `META-INF/maven/*/*/pom.properties` at root (`path == ""`).
+    if len(own_coords) > 1:
+        all_dep_entries.extend(own_coords)
+    if extra_dependencies:
+        all_dep_entries.extend(extra_dependencies)
+
+    dedup: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for item in all_dep_entries:
+        art_id = str(item.get("artifact_id") or "").strip()
+        if not art_id:
+            continue
+        group_id = str(item.get("group_id") or "").strip() or "unknown"
+        version = str(item.get("version") or "").strip()
+        key = (group_id, art_id, version)
+        if key not in dedup:
+            dedup[key] = {
+                "group_id": group_id,
+                "artifact_id": art_id,
+                "version": version,
+                "path": str(item.get("path") or ""),
+                "source": str(item.get("source") or ""),
+            }
+    if not dedup:
+        return None, 0
+
+    proj_group = (own_coords[0].get("group_id") if own_coords else "") or "archive.app"
+    proj_art = (own_coords[0].get("artifact_id") if own_coords else "") or (
+        Path(artifact.filename).stem if artifact else "archive"
+    )
+    proj_ver = (own_coords[0].get("version") if own_coords else "") or "0.0.0"
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!-- Generated by corvus from frozen archive embedded library coordinates -->',
+        '<project xmlns="http://maven.apache.org/POM/4.0.0">',
+        "  <modelVersion>4.0.0</modelVersion>",
+        f"  <groupId>{_xml_escape(proj_group)}</groupId>",
+        f"  <artifactId>{_xml_escape(proj_art)}</artifactId>",
+        f"  <version>{_xml_escape(proj_ver)}</version>",
+        "  <dependencies>",
+    ]
+    for key in sorted(dedup):
+        entry = dedup[key]
+        origin_parts = [p for p in (entry["path"], f"source: {entry['source']}" if entry["source"] else "") if p]
+        if origin_parts:
+            lines.append(f"    <!-- {_xml_comment_safe(' · '.join(origin_parts))} -->")
+        lines.append("    <dependency>")
+        lines.append(f"      <groupId>{_xml_escape(entry['group_id'])}</groupId>")
+        lines.append(f"      <artifactId>{_xml_escape(entry['artifact_id'])}</artifactId>")
+        if entry["version"]:
+            lines.append(f"      <version>{_xml_escape(entry['version'])}</version>")
+        lines.append("    </dependency>")
+    lines.append("  </dependencies>")
+    lines.append("</project>")
+    return ("\n".join(lines) + "\n").encode("utf-8"), len(dedup)
+
+
+def freeze_archive_snapshot(
+    archive_path: Path | str,
+    dst_src_dir: Path | str,
+    decompiler: Any,
+    *,
+    artifact: Artifact | None = None,
+    engine: str | None = None,
+    packages: list[str] | None = None,
+    include_libs: list[str] | None = None,
+    extra_dependencies: list[dict[str, Any]] | None = None,
+) -> tuple[str, list[SnapshotFile], ArchiveSnapshotStats]:
+    """Decompile a standalone JAR/WAR and extract its configs into a read-only source snapshot.
+
+    Supports plain JARs, Spring Boot executable fat JARs (`BOOT-INF/classes` + `BOOT-INF/lib`),
+    and Java EE WARs (`WEB-INF/classes` + `WEB-INF/web.xml` + `WEB-INF/lib`). Business classes
+    are decompiled into `src/main/java/`; XML/YAML/properties/web.xml/Maven descriptors go into
+    `src/main/resources/`, `src/main/webapp/`, and `META-INF/`; embedded dependency coordinates
+    are persisted into `META-INF/corvus-archive/pom.xml` so `q.deps` and prefilter see every
+    bundled library version.
+    """
+    source = Path(archive_path)
+    dst = Path(dst_src_dir)
+    if dst.exists() and any(dst.iterdir()):
+        raise FileExistsError(f"snapshot directory is not empty: {dst}")
+
+    pkg_prefixes = _normalize_package_prefixes(packages)
+    lib_globs = [pat.strip() for pat in (include_libs or []) if pat and pat.strip()]
+
+    placeholder = artifact or Artifact(
+        id="archive", filename=source.name, sha256=sha256_file(source), role="app", in_scope=True,
+    )
+
+    with zipfile.ZipFile(source) as archive:
+        infos = sorted(archive.infolist(), key=lambda info: info.filename)
+        names = [info.filename for info in infos]
+        layout = detect_archive_layout(names, source.name)
+        roots = _class_roots(names)
+        scan = scan_artifact(archive, placeholder)
+
+        own_entries = [e for e in scan.classes if not e.container]
+        lib_entries = [e for e in scan.classes if e.container]
+
+        if lib_globs:
+            matched_containers = sorted({e.container for e in lib_entries if _matches_lib_globs(e.container, lib_globs)})
+            if not matched_containers:
+                sample_libs = sorted({PurePosixPath(e.container).name for e in lib_entries})[:10]
+                hint = f"; available nested jars: {', '.join(sample_libs)}" if sample_libs else "; archive has no nested jars"
+                raise ValueError(f"no nested jars matched --include-lib {lib_globs!r}{hint}")
+        else:
+            matched_containers = []
+
+        selected_own = [e for e in own_entries if _matches_packages(e.outer, pkg_prefixes)]
+        selected_libs = [
+            e for e in lib_entries
+            if e.container in matched_containers and _matches_packages(e.outer, pkg_prefixes)
+        ]
+
+        if pkg_prefixes and not selected_own and not selected_libs:
+            pool = own_entries or [e for e in lib_entries if e.container in matched_containers]
+            sample_pkgs = _top_packages(pool)
+            hint = f"; top packages found: {', '.join(sample_pkgs)}" if sample_pkgs else ""
+            raise ValueError(f"no classes matched --package {pkg_prefixes!r}{hint}")
+
+        classes_to_decompile: dict[str, bytes] = {}
+        class_sha_by_path: dict[str, str] = {}
+        nested_archives: dict[str, zipfile.ZipFile] = {}
+        try:
+            for entry in selected_own:
+                data = _read(archive, archive.getinfo(entry.entry))
+                classes_to_decompile[entry.path] = data
+                class_sha_by_path[entry.path] = hashlib.sha256(data).hexdigest()
+
+            for entry in selected_libs:
+                if entry.path in classes_to_decompile:
+                    continue
+                nested = nested_archives.get(entry.container)
+                if nested is None:
+                    nested = zipfile.ZipFile(io.BytesIO(_read(archive, archive.getinfo(entry.container))))
+                    nested_archives[entry.container] = nested
+                data = _read(nested, nested.getinfo(entry.entry))
+                classes_to_decompile[entry.path] = data
+                class_sha_by_path[entry.path] = hashlib.sha256(data).hexdigest()
+
+            if classes_to_decompile:
+                used_engine, engine_version, decompiled = decompiler.decompile_classes(
+                    classes_to_decompile, engine=engine,
+                )
+            else:
+                used_engine = engine or ""
+                engine_version = ""
+                decompiled = {}
+
+            dst.mkdir(parents=True, exist_ok=True)
+            root = dst.resolve()
+            written_paths: set[str] = set()
+            files: list[SnapshotFile] = []
+
+            def write_snapshot_file(
+                rel: str,
+                data: bytes,
+                *,
+                origin: str,
+                engine_name: str | None = None,
+                engine_ver: str | None = None,
+                class_sha: str | None = None,
+            ) -> bool:
+                if rel in written_paths:
+                    return False
+                target = (root / PurePosixPath(rel)).resolve()
+                if not target.is_relative_to(root):
+                    raise ValueError(f"archive path escapes snapshot root: {rel}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                _make_readonly(target)
+                written_paths.add(rel)
+                files.append(SnapshotFile(
+                    path=rel,
+                    origin=origin,
+                    blob_oid_or_sha256=hashlib.sha256(data).hexdigest(),
+                    artifact_id=artifact.id if artifact is not None else None,
+                    engine=engine_name,
+                    engine_version=engine_ver,
+                    class_sha256=class_sha,
+                    in_scope=True,
+                ))
+                return True
+
+            decompiled_count = 0
+            for rel_java, raw_java in sorted(decompiled.items()):
+                safe_java = _safe_rel_path(rel_java)
+                if safe_java is None or not safe_java.endswith(".java"):
+                    continue
+                try:
+                    raw_java.decode("utf-8")
+                    clean_java = raw_java
+                except UnicodeDecodeError:
+                    clean_java = raw_java.decode("utf-8", errors="replace").encode("utf-8")
+                if write_snapshot_file(
+                    f"src/main/java/{safe_java}",
+                    clean_java,
+                    origin="decompiled",
+                    engine_name=used_engine,
+                    engine_ver=engine_version,
+                    class_sha=class_sha_by_path.get(safe_java[:-5] + ".class"),
+                ):
+                    decompiled_count += 1
+
+            # Preserve any `.java` source files already packaged in the archive when not decompiled.
+            for info in infos:
+                if info.is_dir() or info.file_size > MAX_RESOURCE_BYTES:
+                    continue
+                java_rel = _embedded_java_target_path(info.filename, roots)
+                if java_rel is None:
+                    continue
+                data = _read(archive, info)
+                if b"\x00" in data:
+                    continue
+                write_snapshot_file(java_rel, data, origin="source")
+
+            resource_count = 0
+            for info in infos:
+                if info.is_dir() or info.file_size > MAX_RESOURCE_BYTES:
+                    continue
+                target_rel = _resource_target_path(info.filename, roots, layout)
+                if target_rel is None:
+                    continue
+                data = _read(archive, info)
+                if b"\x00" in data:
+                    continue
+                if write_snapshot_file(target_rel, data, origin="source"):
+                    resource_count += 1
+
+            # Also extract config/MyBatis XML resources from nested jars selected via `--include-lib`.
+            for container in matched_containers:
+                nested = nested_archives.get(container)
+                if nested is None:
+                    nested = zipfile.ZipFile(io.BytesIO(_read(archive, archive.getinfo(container))))
+                    nested_archives[container] = nested
+                for info in sorted(nested.infolist(), key=lambda i: i.filename):
+                    if info.is_dir() or info.file_size > MAX_RESOURCE_BYTES:
+                        continue
+                    safe_sub = _safe_rel_path(info.filename)
+                    if safe_sub is None or safe_sub.startswith("META-INF/") or safe_sub.endswith((".class", ".java")):
+                        continue
+                    if PurePosixPath(safe_sub).suffix.lower() not in _RESOURCE_EXTENSIONS:
+                        continue
+                    data = _read(nested, info)
+                    if b"\x00" in data:
+                        continue
+                    if write_snapshot_file(f"src/main/resources/{safe_sub}", data, origin="source"):
+                        resource_count += 1
+
+            pom_bytes, dep_count = _render_archive_pom(
+                artifact, scan.dependencies, extra_dependencies=extra_dependencies,
+            )
+            if pom_bytes is not None:
+                if write_snapshot_file("META-INF/corvus-archive/pom.xml", pom_bytes, origin="source"):
+                    resource_count += 1
+        finally:
+            for nested in nested_archives.values():
+                nested.close()
+
+    skipped = len(own_entries) - len(selected_own)
+    stats = ArchiveSnapshotStats(
+        layout=layout,
+        engine=used_engine,
+        engine_version=engine_version,
+        own_classes=len(own_entries),
+        decompiled_files=decompiled_count,
+        included_lib_jars=len(matched_containers),
+        resource_files=resource_count,
+        dependency_count=dep_count,
+        skipped_classes=skipped,
+    )
+    return manifest_sha256(files), files, stats

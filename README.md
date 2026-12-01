@@ -47,7 +47,7 @@ Sample verified finding produced during the run (`F-001`):
 - **Multi-Agent Blackboard Coordination**: Isolated roles (`Recon`, `Ranker`, `Summarize`, `Analyze`, `Followup`, blind `Challenge`) collaborate exclusively through the append-only SQLite WAL blackboard (`run.db`) and lease-bound tokens.
 - **Controlled MCP Tool Broker (`corvus-mcp`)**: Disables built-in shell/file tools on CLI agents so every code read and index query goes through `corvus-mcp` with audit logs and SHA-256 digests. Automatically hides `decompile.*` tools on source-only runs with no registered binary artifacts.
 - **Program-Verified Evidence & Completeness**: Verifies verbatim snapshot quotes via SHA-256, checks `tool_call_id` and method-summary references before persistence, derives unit status (`verified_safe` / `has_hypothesis` / `partial`) programmatically, and blocks confirmation whenever any required step carries an unresolved `Gap`.
-- **Built-in Multi-Dimensional Indexer, Decompiler & Multi-JDK Support**: Pure-Python `tree-sitter-java` + `lxml` indexing (Java AST, call graph, Web/Servlet/Filter/MQ/RPC entries, RCE/deserialization sinks, MyBatis XML `${}`/`#{}`, `pom.xml`/`application.yml`), JAR/WAR artifact decompilation (Vineflower / CFR / `javap`), and per-project / per-tool JDK profile switching.
+- **Built-in Multi-Dimensional Indexer, Direct JAR/WAR Auditing & Multi-JDK Support**: Pure-Python `tree-sitter-java` + `lxml` indexing (Java AST, call graph, Web/Servlet/Filter/MQ/RPC entries, RCE/deserialization sinks, MyBatis XML `${}`/`#{}`, `pom.xml`/`application.yml`/`web.xml`), direct auditing of standalone `.jar` and `.war` archives (plain JAR, Spring Boot fat JAR, Java EE WAR via Vineflower / CFR / `javap`), and per-project / per-tool JDK profile switching.
 - **4-View Dual-Graph Workbench (`corvus serve` & `corvus graph`)**:
   - `01 Setup & Gate`: inspect/edit skills, confirm project conventions, tune token budgets;
   - `02 Agent Monitor`: live Neo4j-style Exploration & Attempt Graph showing retries, summary cache hits, pruning, gaps, and Challenge rays;
@@ -177,17 +177,46 @@ corvus report --format json -w .corvus-audit
 
 ---
 
-## Binary Artifacts & Multi-JDK Configuration
+## Direct JAR/WAR Auditing & Multi-JDK Configuration
 
-When auditing projects that depend on closed-source JAR/WAR archives or require specific JDK versions:
+Corvus can audit standalone compiled **`.jar`** and **`.war`** archives directly without a source repository — automatically recognizing **plain JARs**, **Spring Boot fat JARs** (`BOOT-INF/classes` + `BOOT-INF/lib`, skipping Spring Boot loader classes), and **Java EE WARs** (`WEB-INF/classes` + `WEB-INF/web.xml` + `WEB-INF/lib`):
+
+```bash
+# Audit a standalone Spring Boot fat JAR or plain JAR directly (auto-detects Vineflower or CFR from filename)
+corvus init /path/to/app.jar \
+  --decompiler /path/to/vineflower.jar \
+  --workspace .corvus-jar
+
+# Or set CORVUS_VINEFLOWER_JAR / CORVUS_CFR_JAR once (persisted into run_dir/corvus.yaml automatically)
+export CORVUS_VINEFLOWER_JAR=/path/to/vineflower.jar
+corvus init /path/to/legacy-portal.war --workspace .corvus-war
+
+# Shaded / uber JAR: restrict decompilation to your own packages
+corvus init /path/to/shaded.jar --package com.acme --package com.partner -w .corvus-shaded
+
+# Multi-module Spring Boot JAR / WAR: also decompile internal modules bundled under BOOT-INF/lib or WEB-INF/lib
+corvus init /path/to/portal.war --include-lib 'acme-*.jar' -w .corvus-portal
+
+# Attach extra runtime dependency JARs (-a) or run an incremental JAR-to-JAR audit (--base latest)
+corvus init /path/to/app-1.1.jar -a /path/to/extra-lib.jar --base latest -w .corvus-jar
+```
+
+During archive initialization, Corvus:
+1. Freezes the original `.jar`/`.war` under `<run_dir>/artifacts/` so `decompile.class`, `decompile.find`, and `decompile.bytecode` (`javap`) remain available on demand for nested `BOOT-INF/lib` / `WEB-INF/lib` dependency classes.
+2. Decompiles the application's own classes into the read-only `<run_dir>/src/src/main/java/` snapshot and extracts configuration/MyBatis/Maven/web descriptors (`application*.yml`, `*.properties`, `*.xml`, `WEB-INF/web.xml`, `*.jsp`, `META-INF/MANIFEST.MF`, `pom.xml`).
+3. Synthesizes `META-INF/corvus-archive/pom.xml` from embedded `BOOT-INF/lib` / `WEB-INF/lib` / shaded coordinates so `q.deps`, `deserialization` prefiltering, and evidence verification see exact bundled library versions.
+4. Runs the exact same indexing, prefiltering, `corvus plan`, `corvus run`, `corvus challenge`, `corvus serve`, and `corvus report` pipeline as a source repository.
+
+When auditing source repositories alongside binary artifacts or pinning specific JDK versions:
 
 ```bash
 # Auto-discover local JDK installations
 corvus tools jdk
 
-# Initialize with a binary artifact and pinned JDK
+# Initialize a source repository with a binary artifact and pinned JDK
 corvus init ./my-legacy-app \
   --artifact ./build/app.jar \
+  --decompiler /path/to/vineflower.jar \
   --jdk /path/to/jdk-8 \
   --workspace .corvus-legacy
 
@@ -230,7 +259,7 @@ Inspect built-in skills with `corvus skills list` and `corvus skills show <id>`.
 
 | Command | Description |
 |---|---|
-| `corvus init <repo> -w <ws>` | Freeze read-only snapshot, build index, and run deterministic prefilter |
+| `corvus init <repo\|app.jar\|app.war> -w <ws>` | Freeze read-only snapshot (repo or decompiled `.jar`/`.war`), build index, and run prefilter |
 | `corvus plan -w <ws>` | Show prefilter breakdown, hot methods, and per-role token/cost estimates |
 | `corvus recon -w <ws>` | Run Recon agent to detect stack conventions and reference docs |
 | `corvus conventions --confirm-all -w <ws>` | Set and confirm project conventions to satisfy the run gate |

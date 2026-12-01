@@ -46,7 +46,12 @@ def _dependency(index: _Index, path: str, line: int, group: str, artifact: str, 
 
 
 def _maven(index: _Index, path: Path, relative: str) -> None:
-    root = etree.parse(str(path), parser=xml_parser()).getroot()
+    try:
+        root = etree.parse(str(path), parser=xml_parser()).getroot()
+    except etree.XMLSyntaxError:
+        return
+    if root is None:
+        return
     namespace = etree.QName(root).namespace
     ns = {"": namespace} if namespace else {}
 
@@ -86,7 +91,7 @@ def _maven(index: _Index, path: Path, relative: str) -> None:
 
 
 def _gradle(index: _Index, path: Path, relative: str) -> None:
-    source = path.read_text(encoding="utf-8")
+    source = path.read_text(encoding="utf-8", errors="replace")
     source = re.sub(r"/\*.*?\*/", lambda match: re.sub(r"[^\n]", " ", match[0]), source, flags=re.S)
     for match in _GRADLE_DEP.finditer(source):
         line = source.count("\n", 0, match.start("group")) + 1
@@ -121,9 +126,13 @@ def _yaml_settings(index: _Index, path: Path, relative: str) -> None:
             end = node.end_mark.line + bool(node.end_mark.column)
             _config(index, relative, prefix, node.value, start, max(start, end))
 
-    for document in yaml.compose_all(path.read_text(encoding="utf-8"), Loader=yaml.SafeLoader):
-        if document is not None:
-            flatten(document, "", 1, frozenset())
+    try:
+        documents = yaml.compose_all(path.read_text(encoding="utf-8", errors="replace"), Loader=yaml.SafeLoader)
+        for document in documents:
+            if document is not None:
+                flatten(document, "", 1, frozenset())
+    except yaml.YAMLError:
+        return
 
 
 def _unescape_property(text: str) -> str:
@@ -139,7 +148,7 @@ def _properties(index: _Index, path: Path, relative: str) -> None:
     key_value = re.compile(r"((?:\\.|[^\s:=\\])+)(?:\s*[:=]\s*|\s+)?(.*)")
     pending = ""
     start = 0
-    for line, physical in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+    for line, physical in enumerate(path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
         physical = physical.lstrip()
         if not pending:
             if not physical or physical.startswith(("#", "!")):
@@ -157,7 +166,7 @@ def _properties(index: _Index, path: Path, relative: str) -> None:
 
 def _manifest(index: _Index, path: Path, relative: str) -> None:
     headers = []
-    for line, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for line, text in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         if text.startswith(" ") and headers:
             key, value, start, _ = headers[-1]
             headers[-1] = key, value + text[1:], start, line
@@ -168,6 +177,49 @@ def _manifest(index: _Index, path: Path, relative: str) -> None:
         _config(index, relative, key, value, start, end)
 
 
+def _web_xml(index: _Index, path: Path, relative: str) -> None:
+    """Index servlet, filter, mapping, and context-param declarations in a Java EE web.xml."""
+    try:
+        root = etree.parse(str(path), parser=xml_parser()).getroot()
+    except etree.XMLSyntaxError:
+        return
+    if root is None or etree.QName(root).localname != "web-app":
+        return
+    namespace = etree.QName(root).namespace
+    ns = {"": namespace} if namespace else {}
+
+    def text(node: etree._Element, child: str) -> str:
+        return node.findtext(child, default="", namespaces=ns).strip()
+
+    for node in root.findall("servlet", namespaces=ns):
+        name, cls = text(node, "servlet-name"), text(node, "servlet-class")
+        if name and cls:
+            line = node.sourceline or 1
+            _config(index, relative, f"servlet.{name}", cls, line, line)
+    for node in root.findall("servlet-mapping", namespaces=ns):
+        name = text(node, "servlet-name")
+        patterns = [p.text.strip() for p in node.findall("url-pattern", namespaces=ns) if p.text and p.text.strip()]
+        if name and patterns:
+            line = node.sourceline or 1
+            _config(index, relative, f"servlet-mapping.{name}", ", ".join(patterns), line, line)
+    for node in root.findall("filter", namespaces=ns):
+        name, cls = text(node, "filter-name"), text(node, "filter-class")
+        if name and cls:
+            line = node.sourceline or 1
+            _config(index, relative, f"filter.{name}", cls, line, line)
+    for node in root.findall("filter-mapping", namespaces=ns):
+        name = text(node, "filter-name")
+        patterns = [p.text.strip() for p in node.findall("url-pattern", namespaces=ns) if p.text and p.text.strip()]
+        if name and patterns:
+            line = node.sourceline or 1
+            _config(index, relative, f"filter-mapping.{name}", ", ".join(patterns), line, line)
+    for node in root.findall("context-param", namespaces=ns):
+        name, val = text(node, "param-name"), text(node, "param-value")
+        if name:
+            line = node.sourceline or 1
+            _config(index, relative, f"context-param.{name}", val, line, line)
+
+
 def index_config_dependencies(index: _Index, root: Path, paths: list[Path]) -> set[Path]:
     indexed = set()
     for path in paths:
@@ -176,12 +228,14 @@ def index_config_dependencies(index: _Index, root: Path, paths: list[Path]) -> s
             _maven(index, path, relative)
         elif path.name in {"build.gradle", "build.gradle.kts"}:
             _gradle(index, path, relative)
-        elif path.name.startswith("application") and path.suffix in {".yml", ".yaml"}:
+        elif path.name.startswith(("application", "bootstrap")) and path.suffix in {".yml", ".yaml"}:
             _yaml_settings(index, path, relative)
-        elif path.name.startswith("application") and path.suffix == ".properties":
+        elif path.name.startswith(("application", "bootstrap")) and path.suffix == ".properties":
             _properties(index, path, relative)
         elif path.name == "MANIFEST.MF":
             _manifest(index, path, relative)
+        elif path.name == "web.xml":
+            _web_xml(index, path, relative)
         else:
             continue
         indexed.add(path)

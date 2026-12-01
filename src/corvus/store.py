@@ -311,6 +311,12 @@ class BlackboardStore:
     def update_run_status(self, run_id: str, status: str) -> None:
         self._update("runs", "id=?", (run_id,), status=str(status))
 
+    def update_run_manifest(self, run_id: str, manifest_sha256: str, commit_oid: str | None = None) -> None:
+        fields: dict[str, Any] = {"manifest_sha256": manifest_sha256}
+        if commit_oid is not None:
+            fields["commit_oid"] = commit_oid
+        self._update("runs", "id=?", (run_id,), **fields)
+
     # ------------------------------------------------------------ snapshot & index
 
     def upsert_artifacts(self, artifacts: list[Artifact]) -> None:
