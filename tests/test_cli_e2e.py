@@ -49,10 +49,14 @@ def set_config(ws: Path, agents: int | None = None, **summaries) -> None:
 
 def test_full_cli_chain_on_sample(tmp_path: Path):
     ws = tmp_path / "ws"
-    assert "tenant-idor" in cli("skills", "list")
+    skills_out = cli("skills", "list")
+    for expected_sid in ("tenant-idor", "cmd-injection", "deserialization", "sql-injection",
+                         "ssrf", "xxe", "auth-bypass-bfla", "spring-config-exposure", "dependency-cve-reachability"):
+        assert expected_sid in skills_out
     assert "tenant_in_query" in cli("skills", "show", "tenant-idor")
 
-    out = cli("init", SAMPLE, "--workspace", ws)
+    out = cli("init", SAMPLE, "--skills", "tenant-idor", "--skills", "cmd-injection", "--skills", "deserialization",
+              "--workspace", ws)
     assert "19 units · 10 retained · 9 excluded" in out
     rd = run_dir(ws)
     assert (rd / "corvus.yaml").is_file() and (rd / "src" / "pom.xml").is_file()

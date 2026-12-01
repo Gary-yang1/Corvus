@@ -1,13 +1,13 @@
 ---
 id: deserialization
-version: 1.1.0
-title: 不安全的反序列化 (Java / JSON / YAML / XML)
+version: 1.2.0
+title: 不安全的反序列化 (Java / JSON / YAML / XML / Hessian / XStream / Kryo)
 severity_default: critical
 unit_mode: sink
 
 graph_columns:
   - {title: "流量 / 过滤器入口", sub: "Filter / Controller / RPC"}
-  - {title: "反序列化调用点", sub: "ObjectInputStream / JSON"}
+  - {title: "反序列化调用点", sub: "ObjectInputStream / JSON / XStream"}
   - {title: "类型控制与白名单", sub: "ObjectInputFilter / AutoType"}
   - {title: "依赖组件与 Gadget 面", sub: "pom.xml / Classpath"}
 
@@ -22,8 +22,21 @@ prefilter:
     - "java.beans.XMLDecoder#readObject"
     - "com.alibaba.fastjson.JSON#parse"
     - "com.alibaba.fastjson.JSON#parseObject"
+    - "com.alibaba.fastjson2.JSON#parse"
+    - "com.alibaba.fastjson2.JSON#parseObject"
     - "com.fasterxml.jackson.databind.ObjectMapper#readValue"
+    - "com.fasterxml.jackson.databind.ObjectMapper#enableDefaultTyping"
+    - "com.fasterxml.jackson.databind.ObjectMapper#activateDefaultTyping"
     - "org.yaml.snakeyaml.Yaml#load"
+    - "org.yaml.snakeyaml.Yaml#loadAll"
+    - "org.yaml.snakeyaml.Yaml#loadAs"
+    - "com.caucho.hessian.io.HessianInput#readObject"
+    - "com.caucho.hessian.io.Hessian2Input#readObject"
+    - "com.thoughtworks.xstream.XStream#fromXML"
+    - "com.esotericsoftware.kryo.Kryo#readObject"
+    - "com.esotericsoftware.kryo.Kryo#readClassAndObject"
+    - "org.springframework.util.SerializationUtils#deserialize"
+    - "org.apache.commons.lang3.SerializationUtils#deserialize"
   config_patterns: ["**/pom.xml", "**/build.gradle", "**/build.gradle.kts", "**/application*.yml", "**/application*.properties"]
   slice_depth: 10
 

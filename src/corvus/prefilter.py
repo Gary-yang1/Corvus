@@ -384,11 +384,63 @@ def _prefilter_entry_skill(
 ) -> tuple[list[AuditUnit], list[dict[str, Any]]]:
     extra = skill.prefilter.model_extra or {}
     depth = int(extra.get("closure_depth", closure_depth))
-    target_sinks = _resolve_entry_target_sinks(store, skill, conventions)
-    entries = [e for e in q_entries(store) if e.enabled]
+    entry_kinds = set(extra.get("entry_kinds", []))
+    entries = [
+        e for e in q_entries(store)
+        if e.enabled and (not entry_kinds or e.protocol_or_category in entry_kinds)
+    ]
 
     units: list[AuditUnit] = []
     events_spec: list[dict[str, Any]] = []
+
+    if skill.prefilter.mode == "entry_exposure":
+        # Auth / access-control skills audit every matching externally exposed entry point directly,
+        # attaching global security/filter/config files so the agent can verify auth enforcement.
+        extra_paths: list[str] = []
+        for ctrl in q_filters(store):
+            sym = symbols_by_id.get(ctrl.symbol_id)
+            if sym and sym.path:
+                extra_paths.append(sym.path)
+        if skill.prefilter.config_patterns:
+            for sym in (*q_deps(store), *q_config(store)):
+                if sym.path and path_matches(sym.path, skill.prefilter.config_patterns):
+                    extra_paths.append(sym.path)
+        for entry in entries:
+            visited, _, _ = _forward_closure(entry.symbol_id, fwd, min(depth, 4))
+            dep_files = _collect_dep_files(visited, symbols_by_id, extra_paths)
+            uid = _unit_id(skill.id, entry.id)
+            unit = AuditUnit(
+                id=uid,
+                unit_mode=UnitMode.entry,
+                target_id=entry.id,
+                skill_id=skill.id,
+                applicable=True,
+                prefilter={
+                    "verdict": "reach",
+                    "entry_symbol": entry.symbol_id,
+                    "entry_kind": entry.protocol_or_category,
+                    "route": entry.path_or_pattern,
+                    "sinks": [],
+                    "chain": [entry.symbol_id],
+                    "unresolved_edges": [],
+                    "priority": 2,
+                },
+                status=UnitStatus.pending,
+                reason=f"prefilter retained (entry_exposure): {entry.protocol_or_category} endpoint {entry.path_or_pattern or entry.symbol_id}",
+                dep_files=dep_files,
+            )
+            events_spec.append({
+                "event_type": "node_born",
+                "state": "exploring",
+                "badge": "入口暴露",
+                "src_symbol": entry.symbol_id,
+                "dst_symbol": None,
+                "detail": {"unit_id": uid, "verdict": "reach", "entry_kind": entry.protocol_or_category, "detail": unit.reason},
+            })
+            units.append(unit)
+        return units, events_spec
+
+    target_sinks = _resolve_entry_target_sinks(store, skill, conventions)
 
     for entry in entries:
         visited, traversed, paths = _forward_closure(entry.symbol_id, fwd, depth)
@@ -762,17 +814,38 @@ def _prefilter_config_skill(
                 ))
 
     all_configs = q_config(store)
-    for cfg in all_configs:
-        matched_key = any(p in cfg.signature or fnmatchcase(cfg.signature, p) for p in key_patterns)
-        matched_file = bool(cfg.path and config_patterns and path_matches(cfg.path, config_patterns))
-        if matched_key or matched_file:
-            tid = f"config:{cfg.id}@{skill.id}"
+    group_by_file = bool(extra.get("group_by_file", False))
+    grouped_keys_by_tid: dict[str, list[str]] = {}
+    if group_by_file:
+        by_path: dict[str, list[SymbolRecord]] = defaultdict(list)
+        for cfg in all_configs:
+            matched_key = any(p in cfg.signature or fnmatchcase(cfg.signature, p) for p in key_patterns)
+            matched_file = bool(cfg.path and config_patterns and path_matches(cfg.path, config_patterns))
+            if matched_key or matched_file:
+                by_path[cfg.path or cfg.id].append(cfg)
+        for cfg_path, cfgs in sorted(by_path.items()):
+            first = cfgs[0]
+            tid = f"config:file:{cfg_path}@{skill.id}"
             if tid not in seen_target_ids:
                 seen_target_ids.add(tid)
+                keys = sorted({c.signature for c in cfgs})
+                grouped_keys_by_tid[tid] = keys
                 synthetic_targets.append(TargetSymbol(
-                    id=tid, symbol_id=cfg.id, target_kind=UnitMode.config,
-                    protocol_or_category="config", path_or_pattern=cfg.signature, source="prefilter",
+                    id=tid, symbol_id=first.id, target_kind=UnitMode.config,
+                    protocol_or_category="config", path_or_pattern=cfg_path, source="prefilter",
                 ))
+    else:
+        for cfg in all_configs:
+            matched_key = any(p in cfg.signature or fnmatchcase(cfg.signature, p) for p in key_patterns)
+            matched_file = bool(cfg.path and config_patterns and path_matches(cfg.path, config_patterns))
+            if matched_key or matched_file:
+                tid = f"config:{cfg.id}@{skill.id}"
+                if tid not in seen_target_ids:
+                    seen_target_ids.add(tid)
+                    synthetic_targets.append(TargetSymbol(
+                        id=tid, symbol_id=cfg.id, target_kind=UnitMode.config,
+                        protocol_or_category="config", path_or_pattern=cfg.signature, source="prefilter",
+                    ))
 
     if synthetic_targets:
         store.upsert_targets(synthetic_targets)
@@ -785,20 +858,28 @@ def _prefilter_config_skill(
         for target in matched_targets:
             uid = _unit_id(skill.id, target.id)
             dep_files = _collect_dep_files({target.symbol_id}, symbols_by_id)
+            matched_keys = grouped_keys_by_tid.get(target.id)
+            prefilter_meta: dict[str, Any] = {
+                "verdict": "reach",
+                "target_symbol": target.symbol_id,
+                "chain": [target.symbol_id],
+                "priority": 2,
+            }
+            if matched_keys:
+                prefilter_meta["matched_keys"] = matched_keys
             unit = AuditUnit(
                 id=uid,
                 unit_mode=UnitMode.config,
                 target_id=target.id,
                 skill_id=skill.id,
                 applicable=True,
-                prefilter={
-                    "verdict": "reach",
-                    "target_symbol": target.symbol_id,
-                    "chain": [target.symbol_id],
-                    "priority": 2,
-                },
+                prefilter=prefilter_meta,
                 status=UnitStatus.pending,
-                reason=f"prefilter retained (reach): matched global config/component {target.symbol_id}",
+                reason=(
+                    f"prefilter retained (reach): matched {len(matched_keys)} config key(s) in {target.path_or_pattern}"
+                    if matched_keys else
+                    f"prefilter retained (reach): matched global config/component {target.symbol_id}"
+                ),
                 dep_files=dep_files,
             )
             units.append(unit)

@@ -193,8 +193,17 @@ def test_full_lifecycle_6_stage_e2e_workbench_and_offline_parity(tmp_path: Path)
     runner = CliRunner()
     ws = tmp_path / "ws"
 
-    # ---- Stage 1: `corvus init` freezes examples/sample, builds index, runs prefilter
-    res = runner.invoke(app, ["init", str(SAMPLE_DIR), "--workspace", str(ws)])
+    # ---- Stage 1: `corvus init` freezes examples/sample (3-skill baseline), builds index, runs prefilter
+    res = runner.invoke(
+        app,
+        [
+            "init", str(SAMPLE_DIR),
+            "--skills", "tenant-idor",
+            "--skills", "cmd-injection",
+            "--skills", "deserialization",
+            "--workspace", str(ws),
+        ],
+    )
     assert res.exit_code == 0, res.output
     run_dir = ws / "run_001"
     assert (run_dir / "run.db").is_file()

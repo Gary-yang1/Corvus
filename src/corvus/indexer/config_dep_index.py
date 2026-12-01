@@ -27,10 +27,26 @@ _CONTROLS = {
     "org.springframework.web.servlet.HandlerInterceptor": "interceptor",
     "org.springframework.security.web.SecurityFilterChain": "spring_security",
     "org.springframework.security.config.annotation.web.configuration.WebSecurityConfigurerAdapter": "spring_security",
+    "org.apache.shiro.spring.web.ShiroFilterFactoryBean": "shiro",
+    "org.apache.shiro.mgt.SecurityManager": "shiro",
+    "org.springframework.web.servlet.config.annotation.WebMvcConfigurer": "web_mvc_config",
+    "org.springframework.web.cors.CorsConfigurationSource": "cors",
     "java.io.ObjectInputFilter": "object_input_filter",
     "com.fasterxml.jackson.databind.jsontype.PolymorphicTypeValidator": "polymorphic_type_validator",
     "com.fasterxml.jackson.databind.jsontype.BasicPolymorphicTypeValidator": "polymorphic_type_validator",
+    "javax.net.ssl.X509TrustManager": "tls_trust_manager",
+    "javax.net.ssl.HostnameVerifier": "tls_hostname_verifier",
 }
+
+_SECRET_KEY_RE = re.compile(
+    r"(?:^|[._-])(?:password|passwd|pwd|secret|secret[-_]?key|access[-_]?key(?:[-_]?secret)?|"
+    r"api[-_]?key|private[-_]?key|cipher[-_]?key|aes[-_]?key|signing[-_]?key|jwt[-_]?secret|master[-_]?key)$",
+    re.I,
+)
+_SECRET_PLACEHOLDER_RE = re.compile(
+    r"^(?:\$\{[^}]+\}|@[^@]+@|ENC\([^)]*\)|true|false|null|~|\s*)$",
+    re.I,
+)
 
 
 def _dependency(index: _Index, path: str, line: int, group: str, artifact: str, version: str) -> None:
@@ -103,11 +119,17 @@ def _config(index: _Index, path: str, key: str, value: str, start: int, end: int
     occurrence = {"line": start, "end_line": end, "value": value}
     if symbol in index.details:
         index.details[symbol]["occurrences"].append(occurrence)
-        return
-    index.add_symbol(
-        SymbolRecord(id=symbol, kind="config", path=path, start_line=start, end_line=end, signature=key),
-        key=key, value=value, occurrences=[occurrence],
-    )
+    else:
+        index.add_symbol(
+            SymbolRecord(id=symbol, kind="config", path=path, start_line=start, end_line=end, signature=key),
+            key=key, value=value, occurrences=[occurrence],
+        )
+    if _SECRET_KEY_RE.search(key) and value and not _SECRET_PLACEHOLDER_RE.match(value.strip()):
+        index.add_target(
+            symbol, "sink", "hardcoded_secret", "config:hardcoded_secret",
+            site_key=f"{path}:{start}:{key}",
+            caller_symbol=symbol, path=path, line=start, end_line=end, all_args_constant=False,
+        )
 
 
 def _yaml_settings(index: _Index, path: Path, relative: str) -> None:

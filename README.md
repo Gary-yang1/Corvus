@@ -43,7 +43,7 @@ Sample verified finding produced during the run (`F-001`):
 
 ## Key Capabilities
 
-- **Skill-as-Markdown (`skills/*/SKILL.md` + `references/`)**: Define new vulnerability classes with YAML frontmatter contracts (`unit_mode: entry | sink | config`, `prefilter`, `required_steps`, `confirm_when`/`dismiss_when`, `graph_columns`) and role-scoped Markdown guides. Ships with `tenant-idor`, `cmd-injection`, and `deserialization`.
+- **Skill-as-Markdown (`skills/*/SKILL.md` + `references/`)**: Define new vulnerability classes with YAML frontmatter contracts (`unit_mode: entry | sink | config`, `prefilter`, `required_steps`, `confirm_when`/`dismiss_when`, `graph_columns`) and role-scoped Markdown guides. Ships with **15 built-in skills** covering RCE, SQLi, deserialization, SSRF, XXE, file traversal/upload/ZipSlip, expression/SSTI, JNDI/JDBC URL injection, auth bypass/BFLA, tenant IDOR, XSS/open redirect/CRLF, weak crypto/hardcoded secrets, LDAP/XPath/NoSQL/Lua injection, framework config exposure, and dependency CVE reachability.
 - **Multi-Agent Blackboard Coordination**: Isolated roles (`Recon`, `Ranker`, `Summarize`, `Analyze`, `Followup`, blind `Challenge`) collaborate exclusively through the append-only SQLite WAL blackboard (`run.db`) and lease-bound tokens.
 - **Controlled MCP Tool Broker (`corvus-mcp`)**: Disables built-in shell/file tools on CLI agents so every code read and index query goes through `corvus-mcp` with audit logs and SHA-256 digests. Automatically hides `decompile.*` tools on source-only runs with no registered binary artifacts.
 - **Program-Verified Evidence & Completeness**: Verifies verbatim snapshot quotes via SHA-256, checks `tool_call_id` and method-summary references before persistence, derives unit status (`verified_safe` / `has_hypothesis` / `partial`) programmatically, and blocks confirmation whenever any required step carries an unresolved `Gap`.
@@ -246,11 +246,31 @@ tools:
 
 ---
 
-## Authoring Custom Skills
+## Built-in Audit Skills (15) & Authoring Custom Skills
 
-Inspect built-in skills with `corvus skills list` and `corvus skills show <id>`. To add a new vulnerability class, create `skills/<your-skill>/SKILL.md` (plus optional `references/*.md`):
+Inspect built-in skills with `corvus skills list` and `corvus skills show <id>`:
+
+| Skill ID | Mode | Coverage |
+|---|---|---|
+| `cmd-injection` | `sink` | OS command execution (`Runtime.exec`, `ProcessBuilder`, Commons Exec) |
+| `deserialization` | `sink` | Java `ObjectInputStream`, `XMLDecoder`, Fastjson / Fastjson2, Jackson polymorphic typing, SnakeYAML, Hessian, XStream, Kryo, `SerializationUtils` |
+| `sql-injection` | `sink` | MyBatis `${}`, JDBC `Statement` / dynamic `prepareStatement`, `JdbcTemplate`, JPA/Hibernate, MyBatis-Plus `apply`/`last`/`inSql` |
+| `path-traversal-file` | `sink` | Arbitrary file read/write/delete, path traversal, `MultipartFile#transferTo` upload, ZipSlip |
+| `ssrf` | `sink` | `URL`, `HttpClient`, `OkHttp`, `RestTemplate`, `WebClient`, `Jsoup`, Hutool `HttpUtil` (protocol, private IP/metadata, redirect bypass) |
+| `expression-injection` | `sink` | SpEL, OGNL, MVEL, Groovy, `ScriptEngine`, Velocity, FreeMarker, Bean Validation EL, JEXL, Commons Text (`StringSubstitutor`) |
+| `xxe` | `sink` | DOM, SAX, StAX, `Transformer`, `Validator`, dom4j, JDOM, JAXB `Unmarshaller`, `XMLReader` |
+| `jndi-jdbc-injection` | `sink` | `InitialContext`/`JndiTemplate` lookup, dynamic JDBC URLs (MySQL, H2, PostgreSQL, Derby, DB2) |
+| `auth-bypass-bfla` | `entry` | Broken function-level authorization, Spring Security/Shiro/Filter path bypass, JWT verification flaws |
+| `tenant-idor` | `entry` | Multi-tenant horizontal privilege escalation and missing `tenant_id` isolation |
+| `spring-config-exposure` | `config` | Actuator (`heapdump`/`env`/`jolokia`/`gateway`), H2 Console, Druid, Swagger, wildcard CORS+credentials, `web.xml` |
+| `xss-open-redirect` | `sink` | Reflected XSS (`getWriter`), open redirect (`sendRedirect`/`RedirectView`), CRLF response header injection |
+| `crypto-secrets` | `sink` | Hardcoded secrets in `application*.yml`/`.properties`, weak ciphers/hashes (`AES/ECB`, `DES`, `MD5`), JWT weak keys, TLS verification bypass |
+| `ldap-xpath-nosql-injection` | `sink` | LDAP `DirContext`/`LdapTemplate`, XPath, MongoDB `Document.parse`/`BasicQuery`, Redis Lua injection |
+| `dependency-cve-reachability` | `config` | High-risk dependency CVE verification correlated with actual code/config reachability (`pom.xml`, Gradle, JAR/WAR `BOOT-INF/lib` / `WEB-INF/lib`) |
+
+To add a new vulnerability class, create `skills/<your-skill>/SKILL.md` (plus optional `references/*.md`):
 - Declare `id`, `version`, `unit_mode` (`entry` / `sink` / `config`), `prefilter`, `required_steps`, `confirm_when`/`dismiss_when`, and `graph_columns` in YAML frontmatter;
-- Write role-scoped guidance under `## Recon`, `## Summarize`, `## Analyze`, and `## Challenge`;
+- Write role-scoped guidance under `## Recon`, `## Summarize`, `## Analyze`, `## Challenge`, and `## Verify`;
 - Place it under `skills/` or point `skills.custom_dir` in `corvus.yaml` to your custom directory.
 
 ---

@@ -21,6 +21,40 @@ EXPECTED = {
     "deserialization": ("sink", ["locate_deser_sink", "trace_payload_source", "check_type_whitelist",
                                  "verify_dep_and_gadget"],
                         ["references/fastjson-autotype.md", "references/jdk-readobject.md"]),
+    "sql-injection": ("sink", ["locate_sql_sink", "trace_taint_source", "check_parameterization_or_whitelist",
+                               "caller_exposure"],
+                      ["references/mybatis-sqli.md"]),
+    "path-traversal-file": ("sink", ["locate_file_sink", "trace_path_source", "check_path_confinement",
+                                     "assess_impact_and_exposure"],
+                            []),
+    "ssrf": ("sink", ["locate_http_sink", "trace_url_source", "check_ssrf_controls", "response_exposure"],
+             []),
+    "expression-injection": ("sink", ["locate_eval_sink", "trace_expr_source", "check_sandbox_context",
+                                      "caller_exposure"],
+                             []),
+    "xxe": ("sink", ["locate_xml_parser", "trace_xml_source", "check_xxe_features", "assess_exfil_and_exposure"],
+            ["references/java-xml-parsers.md"]),
+    "jndi-jdbc-injection": ("sink", ["locate_jndi_or_jdbc_sink", "trace_uri_source",
+                                     "check_protocol_and_param_filter", "verify_driver_and_jdk_surface"],
+                            ["references/jdbc-rce-drivers.md"]),
+    "auth-bypass-bfla": ("entry", ["classify_endpoint_sensitivity", "check_global_auth_enforcement",
+                                   "check_function_level_authz", "assess_bypass_impact"],
+                         ["references/spring-shiro-jwt-bypass.md"]),
+    "spring-config-exposure": ("config", ["locate_exposed_config", "verify_auth_protection",
+                                          "check_dangerous_combinations"],
+                               []),
+    "xss-open-redirect": ("sink", ["locate_response_sink", "trace_untrusted_input",
+                                   "check_encoding_or_host_validation", "assess_browser_impact"],
+                          []),
+    "crypto-secrets": ("sink", ["locate_crypto_or_secret_sink", "verify_secret_or_algorithm_strength",
+                                "assess_security_impact"],
+                       []),
+    "ldap-xpath-nosql-injection": ("sink", ["locate_query_sink", "trace_input_source",
+                                            "check_escaping_or_parameterization", "assess_impact_and_exposure"],
+                                   []),
+    "dependency-cve-reachability": ("config", ["verify_component_version", "check_vulnerable_feature_usage",
+                                               "assess_reachability_and_mitigation"],
+                                    ["references/high-risk-java-cves.md"]),
 }
 
 
@@ -43,13 +77,14 @@ def test_builtin_skills_parse_completely(skill_id):
     assert spec.confirm_when and spec.dismiss_when and spec.summary_schema
     assert spec.incremental_global_sensitive
     assert spec.cost_defaults["analyze"]["p90"] >= spec.cost_defaults["analyze"]["p50"] > 0
-    assert spec.prefilter.mode in {"forward_reachability", "backward_slicing"}
+    assert spec.prefilter.mode in {"forward_reachability", "entry_exposure", "backward_slicing", "global_config"}
     if mode == "sink":
         assert spec.prefilter.sink_patterns
     # role sections: all five present, split on the right heading, no leakage across sections
     assert set(spec.sections) == {"recon", "analyze", "summarize", "challenge", "verify"}
     assert all(spec.sections.values())
-    assert spec.sections["analyze"].count(f"`{steps[0]}`") >= 1
+    for step_id in steps:
+        assert spec.sections["analyze"].count(f"`{step_id}`") >= 1
     assert "##" not in spec.sections["recon"] and "对抗" not in spec.sections["analyze"]
     assert sorted(spec.references) == refs
     for rel, ref in spec.references.items():
@@ -108,7 +143,7 @@ def test_discover_override_version_match_and_lock(tmp_path):
     write_skill(custom, "my-check", "0.1.0")
 
     all_skills = discover_skills(BUILTIN, custom)
-    assert set(all_skills) == {"tenant-idor", "cmd-injection", "deserialization", "my-check"}
+    assert set(all_skills) == set(EXPECTED) | {"my-check"}
     assert all_skills["cmd-injection"].version == "9.0.0"           # custom overrides builtin
     assert all_skills["tenant-idor"].version == "1.2.0"
 
