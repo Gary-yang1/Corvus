@@ -47,7 +47,16 @@
   // 可变黑板状态（支持页面内实时交互并联动全部 4 个视图）
   const liveReviews = batch.reviews.map((r) => ({ ...r }));
   let revision = batch.revision || liveReviews.length;
-  const supersededSummaries = new Set(Object.values(summaries).filter((s) => s.status === "superseded").map((s) => s.id));
+  const validSummaryKeys = new Set(
+    Object.values(summaries)
+      .filter((s) => s.status !== "superseded")
+      .map((s) => s.skill + "|" + s.symbol)
+  );
+  const supersededSummaries = new Set(
+    Object.values(summaries)
+      .filter((s) => s.status === "superseded" && !validSummaryKeys.has(s.skill + "|" + s.symbol))
+      .map((s) => s.id)
+  );
   const staleCases = new Set(allCases.filter((u) => u.stale).map((u) => u.case_id));
   const lastStep = () => Math.max(0, timeline.length - 1);
   const agentModel = (role, fallback) => agentsMeta.find((a) => a.role === role)?.model || fallback;
@@ -596,15 +605,18 @@
     hero.append(rail);
     stage.append(hero);
 
-    // 级联失效重算提醒横幅（当用户在视图 3 推翻了 S-001/S-002 时实时出现！）
+    // 级联失效重算提醒横幅（当存在尚未被新版本替代的 superseded 摘要时展示）
     if (supersededSummaries.size > 0) {
       const cBanner = html("div", undefined, "cascade-banner");
       const cbText = html("div");
+      const staleDesc = staleCases.size > 0
+        ? "受影响的假设（" + [...staleCases].join("、") + "）已转为 stale 状态，其依赖步骤回答已撤销，等待 Summarize Agent 重新提取摘要并由 Analyze Agent 重跑。"
+        : "当前尚无受影响的待重核假设；对应方法的重摘要任务已入队，可运行 corvus run --resume 重新提取，或直接撤销失效恢复原摘要。";
       cbText.append(
         html("strong", "⚠ 检测到共享方法摘要失效（" + [...supersededSummaries].join("、") + "）· 已触发 SummaryUse 级联重算队列"),
-        html("p", "受影响的假设（" + [...staleCases].join("、") + "）已转为 stale 状态，其依赖步骤回答已撤销，等待 Summarize Agent 重新提取摘要并由 Analyze Agent 重跑。", "detail-body")
+        html("p", staleDesc, "detail-body")
       );
-      const rerunBtn = html("button", "↻ 立即执行级联重算并恢复有效", "pill-button primary");
+      const rerunBtn = html("button", LIVE ? "↻ 撤销失效并恢复原摘要有效" : "↻ 立即执行级联重算并恢复有效", "pill-button primary");
       rerunBtn.type = "button";
       rerunBtn.addEventListener("click", () => recoverInvalidatedSummaries());
       cBanner.append(cbText, rerunBtn);
@@ -628,7 +640,9 @@
         effState = "stale";
         effTask = meta.role === "summarize"
           ? "待重算已推翻的摘要 " + [...supersededSummaries].join(", ")
-          : "已撤销 " + [...staleCases].join(", ") + " 步骤回答，等待新摘要重跑";
+          : (staleCases.size > 0
+            ? "已撤销 " + [...staleCases].join(", ") + " 步骤回答，等待新摘要重跑"
+            : "等待新版本摘要产出后按需重跑");
       }
       const card = html("div", undefined, "agent-card state-" + effState);
       const top = html("div", undefined, "agent-card-top");
@@ -1505,13 +1519,19 @@
       insp.append(list);
     }
 
-    // 底部一键联调测试按钮：直接在 Neo4j 视图触发 S-001 摘要失效观察级联波及
+    // 底部操作按钮：离线演示支持一键模拟级联失效；Live 模式仅在已失效时提供持久化恢复（防误触篡改 run.db）
     const acts = html("div", undefined, "neo-insp-actions");
     const simId = supersededSummaries.size ? [...supersededSummaries][0]
-      : Object.values(summaries).find((s) => s.status !== "superseded")?.id;
+      : (!LIVE ? Object.values(summaries).find((s) => s.status !== "superseded")?.id : null);
     if (simId) {
       const isSup = supersededSummaries.has(simId);
-      const simBtn = html("button", isSup ? "↻ 执行 " + simId + " 级联重算并恢复图谱" : "⚠ " + (LIVE ? "标记 " : "模拟 ") + simId + " 摘要失效（看图谱级联变琥珀）", "pill-button");
+      const simBtn = html(
+        "button",
+        isSup
+          ? (LIVE ? "↻ 撤销 " + simId + " 失效并恢复有效" : "↻ 执行 " + simId + " 级联重算并恢复图谱")
+          : "⚠ 模拟 " + simId + " 摘要失效（看图谱级联变琥珀）",
+        "pill-button"
+      );
       simBtn.type = "button";
       simBtn.addEventListener("click", () => isSup ? recoverInvalidatedSummaries() : invalidateSummary(simId));
       acts.append(simBtn);
@@ -1522,10 +1542,12 @@
   function invalidateSummary(sumId) {
     const s = summaries[sumId];
     if (!s) return;
+    s.status = "superseded";
     supersededSummaries.add(sumId);
     for (const cid of s.used_by) staleCases.add(cid);
     persist("summaries/" + encodeURIComponent(sumId) + "/invalidate", { reason: "人工标记有误" });
     const nowTc = "tc_inv_" + (extraToolCalls.length + 1);
+    const affectedText = s.used_by.length ? "级联撤销 " + s.used_by.join(", ") + " 步骤并置为 stale" : "当前无受影响假设，已入队重摘要";
     extraToolCalls.push({
       id: nowTc,
       step: lastStep(),
@@ -1535,22 +1557,42 @@
       duration_ms: 3,
       cache_hit: false,
       policy: "audit",
-      summary: "人工标记 " + sumId + " 有误 → 顺着 SummaryUse 级联撤销 " + s.used_by.join(", ") + " 步骤并置为 stale",
+      summary: "人工标记 " + sumId + " 有误 → " + affectedText,
     });
     invalidationLog.push({
       summary: sumId,
       symbol: symbols[s.symbol].label,
       affected: [...s.used_by],
-      action: "人工标记有误 → 级联撤销并重新排队",
+      action: "人工标记有误 → " + affectedText,
     });
-    showToast("已推翻摘要 " + sumId + "：级联撤销 " + s.used_by.join("、") + "，并置为待重核 (stale)");
+    showToast("已推翻摘要 " + sumId + "：" + affectedText);
     syncAllViews();
   }
 
   function recoverInvalidatedSummaries() {
     const list = [...supersededSummaries];
+    if (!list.length) return;
+    for (const sid of list) {
+      if (summaries[sid]) summaries[sid].status = "valid";
+    }
     supersededSummaries.clear();
     staleCases.clear();
+    if (LIVE) {
+      Promise.all(list.map((sid) => persist("summaries/" + encodeURIComponent(sid) + "/restore", { reason: "工作台撤销失效并恢复有效" })))
+        .then(() => {
+          showToast("已撤销失效并持久化恢复：" + list.join("、"));
+          syncAllViews();
+        })
+        .catch(() => {
+          for (const sid of list) {
+            if (summaries[sid]) summaries[sid].status = "superseded";
+            supersededSummaries.add(sid);
+          }
+          syncAllViews();
+        });
+      syncAllViews();
+      return;
+    }
     extraToolCalls.push({
       id: "tc_rec_" + (extraToolCalls.length + 1),
       step: lastStep(),
@@ -2365,16 +2407,19 @@
 
     // 交互式摘要异议与级联失效体验盒
     const dBox = html("div", undefined, "danger-box");
+    const usedText = s.used_by.length ? "（" + s.used_by.join("、") + "）" : "（当前尚无假设引用）";
     if (!isSup) {
-      dBox.append(html("p", "Cairn 级联撤销机制：若复核者认为该热点方法摘要遗漏了分支或存在误判，标记有误后程序将顺着 SummaryUse 自动撤销 " + s.used_by.join("、") + " 的步骤回答并重新排队。"));
+      dBox.append(html("p", "级联撤销机制：若复核者认为该热点方法摘要遗漏了分支或存在误判，标记有误后程序将顺着 SummaryUse 自动撤销相关依赖" + usedText + "并重新入队摘要提取。"));
       const invBtn = html("button", "⚠ 标记摘要 " + s.id + " 有误（触发级联失效）", "pill-button danger");
       invBtn.type = "button";
       invBtn.addEventListener("click", () => invalidateSummary(s.id));
       dBox.append(invBtn);
     } else {
-      dBox.append(html("p", "当前摘要处于 superseded 状态，依赖它的假设（" + s.used_by.join("、") + "）已转为 stale 待重新核实。可前往「02 Agent 运行态」查看重算队列或直接模拟恢复。"));
+      dBox.append(html("p", s.used_by.length
+        ? "当前摘要处于 superseded 状态，依赖它的假设" + usedText + "已转为 stale 待重新核实。可运行 corvus run --resume 重算，或直接恢复原摘要有效。"
+        : "当前摘要处于 superseded 状态（尚无受影响的待重核假设）。可运行 corvus run --resume 重新提取摘要，或直接撤销失效恢复原摘要。"));
       const row = html("div", undefined, "chips");
-      const recBtn = html("button", "↻ 模拟级联重算并恢复有效", "pill-button primary");
+      const recBtn = html("button", LIVE ? "↻ 撤销失效并恢复原摘要有效" : "↻ 模拟级联重算并恢复有效", "pill-button primary");
       recBtn.type = "button";
       recBtn.addEventListener("click", () => recoverInvalidatedSummaries());
       const monBtn = html("button", "前往 Agent 运行态查看队列 →", "pill-button");
@@ -2387,10 +2432,12 @@
 
     section("复用此摘要的假设（SummaryUse: " + s.used_by.length + "）");
     chips(s.used_by.map((cid) => {
-      const b = chip(cid + " " + caseById.get(cid).entry.split("#")[1] + "()", { type: "case", id: cid }, "sym");
+      const u = caseById.get(cid);
+      if (!u) return null;
+      const b = chip(cid + " " + u.entry.split("#")[1] + "()", { type: "case", id: cid }, "sym");
       b.prepend(verdictBadge(cid));
       return b;
-    }));
+    }).filter(Boolean));
     const firstCase = caseById.get(s.used_by[0]);
     if (firstCase) {
       section("支撑该摘要的底层代码证据");

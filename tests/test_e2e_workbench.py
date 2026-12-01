@@ -434,6 +434,19 @@ def test_full_lifecycle_6_stage_e2e_workbench_and_offline_parity(tmp_path: Path)
         live_comparable = {k: v for k, v in state_after.items() if k not in ("mode", "server_run")}
         offline_comparable = {k: v for k, v in offline_view.items() if k != "mode"}
         assert live_comparable == offline_comparable
+
+        # Restore invalidated summary via POST /api/summaries/<id>/restore and verify persistence
+        code, rest_res = _http_json(
+            f"{httpd.url}/api/summaries/{mapper_sum['id']}/restore",
+            method="POST",
+            payload={"reason": "undo accidental invalidation", "actor": "alice"},
+        )
+        assert code == 200 and rest_res["summary"]["status"] == "valid"
+        code, state_restored = _http_json(f"{httpd.url}/api/state")
+        assert code == 200 and state_restored["summaries"][mapper_sum["id"]]["status"] == "valid"
+        units_restored = {u["case_id"]: u for u in state_restored["units"] if u.get("case_id")}
+        assert units_restored[prev_case["case_id"]]["stale"] is False
+        assert units_restored[share_case["case_id"]]["stale"] is False
     finally:
         httpd.shutdown()
         httpd.server_close()

@@ -26,7 +26,7 @@ from ..report import render_json_report, render_markdown_report
 from ..review import GapBlockedError, ReviewConflict, load_skills, submit_review, sync_findings
 from ..scheduler import BlackboardScheduler, GateBlockedError
 from ..store import BlackboardStore
-from ..summaries import enqueue_hot_summary_tasks, invalidate_summary, make_summary_handler
+from ..summaries import enqueue_hot_summary_tasks, invalidate_summary, make_summary_handler, restore_summary
 from ..tools import RunContext
 from .exporter import build_view_model, render_html
 
@@ -439,6 +439,10 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
             self._handle_summary_invalidate(parts[2], body)
             return
 
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "summaries" and parts[3] == "restore":
+            self._handle_summary_restore(parts[2], body)
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown endpoint: {path}", "code": "not_found"})
 
     def _handle_conventions(self, body: dict[str, Any]) -> None:
@@ -630,6 +634,22 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
             "ok": True,
             "revision": revision,
             "report": rep.model_dump(mode="json"),
+        })
+
+    def _handle_summary_restore(self, summary_id: str, body: dict[str, Any]) -> None:
+        reason = str(body.get("reason") or "restored via web workbench").strip()
+        actor = str(body.get("actor") or "web").strip()
+        with self._open_store() as store:
+            try:
+                summary = restore_summary(store, self.server.run_id, summary_id, actor=actor, reason=reason)
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc), "code": "not_found"})
+                return
+            revision = store.current_revision(self.server.run_id)
+        self._send_json(HTTPStatus.OK, {
+            "ok": True,
+            "revision": revision,
+            "summary": summary.model_dump(mode="json"),
         })
 
     def _handle_run(self, body: dict[str, Any]) -> None:

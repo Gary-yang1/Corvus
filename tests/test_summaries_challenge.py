@@ -240,7 +240,19 @@ def test_save_summary_validity_key_high_citation_and_cascade_invalidation(tmp_pa
         assert store.get_unit(u_share.id).status == "pending"
         pending_an = [t for t in store.list_tasks(status="pending", type="analyze") if t.unit_id in {u_prev.id, u_share.id}]
         assert len(pending_an) == 2
+        assert len(rep.resummarized_tasks) == 1
+        assert any(t.type == "summarize" and t.status == "pending" for t in store.list_tasks())
         assert any(e.event_type == "summary_superseded" for e in store.list_explore_events("run_001"))
+
+        # Restoring S-001 rolls back status, pending re-tasks, revoked step answers, and stale hypotheses
+        from corvus.summaries import restore_summary
+        restored = restore_summary(store, "run_001", "S-001")
+        assert restored.status == "valid"
+        assert {s.id: s.status for s in store.list_summaries()} == {"S-001": "valid", "S-002": "valid"}
+        assert store.get_hypothesis("H-001").status == "pending_review"
+        assert store.get_hypothesis("H-003").status == "pending_review"
+        assert store.list_step_answers(u_prev.id, include_revoked=False)
+        assert not [t for t in store.list_tasks(status="pending") if "after:S-001" in t.dedup_key]
     finally:
         store.close()
 

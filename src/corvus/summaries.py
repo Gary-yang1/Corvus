@@ -50,6 +50,7 @@ class InvalidationReport(BaseModel):
     affected_hypotheses: list[str] = Field(default_factory=list)
     revoked_steps: list[tuple[str, str]] = Field(default_factory=list)
     reenqueued_tasks: list[str] = Field(default_factory=list)
+    resummarized_tasks: list[str] = Field(default_factory=list)
     reason: str = ""
     actor: str = ""
 
@@ -496,9 +497,22 @@ def invalidate_summary(
         steps_by_unit[uid].append(step_id)
 
     reenqueued: list[str] = []
+    resummarized: list[str] = []
     with store.transaction(immediate=True):
         for sid in affected_sums:
             store.update_summary_status(sid, "superseded")
+        resum_dedup = f"resummarize:{root_summary.skill_id}:{root_summary.symbol_id}:after:{summary_id}"
+        resum_tid = f"T-rsum-{_short_hash(resum_dedup)}"
+        if store.enqueue_task(TaskRecord(
+            id=resum_tid,
+            type=TaskType.summarize,
+            symbol_id=root_summary.symbol_id,
+            question=root_summary.skill_id,
+            dedup_key=resum_dedup,
+            status=TaskStatus.pending,
+            attempts_left=2,
+        )):
+            resummarized.append(resum_tid)
         for uid, step_ids in steps_by_unit.items():
             store.revoke_step_answers(uid, step_ids)
         for hid in affected_hyps:
@@ -540,9 +554,73 @@ def invalidate_summary(
         affected_hypotheses=affected_hyps,
         revoked_steps=affected_steps,
         reenqueued_tasks=reenqueued,
+        resummarized_tasks=resummarized,
         reason=reason,
         actor=actor,
     )
+
+
+def restore_summary(
+    store: BlackboardStore,
+    run_id: str,
+    summary_id: str,
+    *,
+    actor: str = "web",
+    reason: str = "restored via workbench",
+) -> MethodSummary:
+    """Restore a superseded summary back to `valid` and cancel pending recomputation tasks."""
+    store.get_run(run_id)
+    summaries = {s.id: s for s in store.list_summaries()}
+    if summary_id not in summaries:
+        raise KeyError(f"summary '{summary_id}' not found")
+
+    _, affected_sums, affected_units, affected_hyps, affected_steps = (
+        _collect_invalidation_blast_radius(store, summary_id)
+    )
+    restored_set = set(affected_sums)
+    still_superseded = {
+        s.id for s in summaries.values()
+        if s.status == "superseded" and s.id not in restored_set
+    }
+    uses = store.list_summary_uses()
+
+    with store.transaction(immediate=True) as conn:
+        for sid in affected_sums:
+            store.update_summary_status(sid, "valid")
+        conn.execute(
+            "UPDATE tasks SET status = 'cancelled' "
+            "WHERE status = 'pending' AND (dedup_key LIKE ? OR dedup_key LIKE ?)",
+            (f"resummarize:%:after:{summary_id}", f"reanalyze:%:after:{summary_id}"),
+        )
+        for uid, step_id in affected_steps:
+            ans_list = [a for a in store.list_step_answers(uid, include_revoked=True) if a.step_id == step_id]
+            for ans in ans_list:
+                if ans.revoked and not (set(ans.summary_ids) & still_superseded):
+                    conn.execute(
+                        "UPDATE step_answers SET revoked = 0 WHERE unit_id = ? AND step_id = ?",
+                        (uid, step_id),
+                    )
+        for hid in affected_hyps:
+            hyp = store.get_hypothesis(hid)
+            dep_sums = {u.summary_id for u in uses if u.hyp_id == hid or u.unit_id == hyp.unit_id}
+            if hyp.status == HypStatus.stale and not (dep_sums & still_superseded):
+                store.update_hypothesis(hid, status=HypStatus.pending_review)
+        for uid in affected_units:
+            unit = store.get_unit(uid)
+            dep_sums = {u.summary_id for u in uses if u.unit_id == uid}
+            if (
+                unit.status == UnitStatus.pending
+                and f"after summary {summary_id} invalidated" in (unit.reason or "")
+                and not (dep_sums & still_superseded)
+            ):
+                has_gap = bool(store.list_gaps(unit_id=uid))
+                store.update_unit_state(
+                    uid,
+                    UnitStatus.partial if has_gap else UnitStatus.complete,
+                    reason=f"restored after summary {summary_id} ({actor}: {reason})",
+                )
+
+    return next(s for s in store.list_summaries() if s.id == summary_id)
 
 
 # ---------------------------------------------------------------- dispute handling
