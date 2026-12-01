@@ -63,6 +63,21 @@
 
   // live 模式（corvus serve / T16）：操作同时持久化到 run.db；offline 模式只在页面内演练
   const LIVE = batch.mode === "live";
+  let knownServerSig = "";
+  function stateFingerprint(data) {
+    const unitSig = (data.units || []).map((u) => [
+      u.id, u.state, u.conclusion || "", u.case_id || "", u.score ?? "",
+      u.hyp_status || "", u.gap ? 1 : 0, u.challenge?.verdict || "",
+    ].join(":")).join("|");
+    const sumSig = Object.values(data.summaries || {}).map((s) => s.id + ":" + s.status).sort().join("|");
+    return [
+      data.status || "", data.revision || 0, (data.reviews || []).length,
+      (data.findings || []).length, (data.tool_calls || []).length,
+      (data.explore_graph?.edges || []).length, sumSig, unitSig,
+    ].join("#");
+  }
+  if (LIVE) knownServerSig = stateFingerprint(batch);
+
   function persist(path, payload) {
     if (!LIVE) return Promise.resolve(null);
     const call = typeof window.__CORVUS_LIVE__ === "function"
@@ -72,7 +87,14 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       }).then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(new Error(t || r.statusText)))));
-    return call.catch((err) => {
+    return call.then((res) => {
+      if (typeof window.__CORVUS_LIVE__ !== "function") {
+        fetch("/api/state").then((r) => (r.ok ? r.json() : null)).then((st) => {
+          if (st) knownServerSig = stateFingerprint(st);
+        }).catch(() => {});
+      }
+      return res;
+    }).catch((err) => {
       showToast("写入 run.db 失败：" + err.message);
       throw err;
     });
@@ -3157,4 +3179,54 @@
     select(null);
   }
   switchView(initialView);
+
+  if (LIVE) {
+    const refreshBtn = $("live-refresh");
+    const saveUrlState = () => {
+      const p = new URLSearchParams();
+      if (activeView) p.set("view", activeView);
+      if (activeSkillId) p.set("skill", activeSkillId);
+      if (manualTheme) p.set("theme", manualTheme);
+      if (selection && selection.type && selection.id) p.set("select", selection.type + ":" + selection.id);
+      if (activeView === "monitor") {
+        p.set("step", String(timelineStep));
+        if (neoSelection && neoSelection.type && neoSelection.id) p.set("neo", neoSelection.type + ":" + neoSelection.id);
+      }
+      history.replaceState(null, "", "#" + p.toString());
+    };
+    const reloadWithState = () => {
+      saveUrlState();
+      location.reload();
+    };
+    if (refreshBtn) {
+      refreshBtn.hidden = false;
+      refreshBtn.addEventListener("click", reloadWithState);
+    }
+    if (typeof window.__CORVUS_LIVE__ !== "function") {
+      let pollBusy = false;
+      setInterval(() => {
+        if (pollBusy || document.visibilityState !== "visible") return;
+        pollBusy = true;
+        fetch("/api/state")
+          .then((r) => (r.ok ? r.json() : null))
+          .then((st) => {
+            if (!st) return;
+            const sig = stateFingerprint(st);
+            if (sig === knownServerSig) return;
+            const tag = document.activeElement?.tagName;
+            if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+              if (refreshBtn) {
+                refreshBtn.textContent = "↻ 有新状态";
+                refreshBtn.classList.add("primary");
+              }
+              return;
+            }
+            knownServerSig = sig;
+            reloadWithState();
+          })
+          .catch(() => {})
+          .finally(() => { pollBusy = false; });
+      }, 5000);
+    }
+  }
 })();

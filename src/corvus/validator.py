@@ -715,7 +715,10 @@ def validate_step_answer(
     store.get_run(run_id)
     if answer is None or answer.revoked:
         return StepCheckResult(step_id=step.id, satisfied=False, reason="missing or revoked step answer")
+    resolved_gaps = store.resolved_gap_ids()
     if answer.gap_id:
+        if answer.gap_id in resolved_gaps:
+            return StepCheckResult(step_id=step.id, satisfied=True, matched_accepts=["gap_resolved"])
         return StepCheckResult(step_id=step.id, satisfied=False, reason=f"unresolved gap: {answer.gap_id}")
     if not answer.answer.strip():
         return StepCheckResult(step_id=step.id, satisfied=False, reason="step answer text is empty")
@@ -853,6 +856,11 @@ def derive_unit_status(
     unit_hyps = store.list_hypotheses(unit_id=unit_id)
 
     # Gather all unresolved gaps linked to the unit, its hypotheses, or its step answers
+    resolved_gaps = store.resolved_gap_ids()
+    resolved_step_ids = {
+        g.step_id for g in store.list_gaps(unit_id=unit_id, include_resolved=True)
+        if g.id in resolved_gaps and g.step_id
+    }
     gap_ids: list[str] = []
     seen_gaps: set[str] = set()
     for g in store.list_gaps(unit_id=unit_id):
@@ -865,7 +873,7 @@ def derive_unit_status(
                 seen_gaps.add(g.id)
                 gap_ids.append(g.id)
     for ans in answers.values():
-        if ans.gap_id and ans.gap_id not in seen_gaps:
+        if ans.gap_id and ans.gap_id not in resolved_gaps and ans.gap_id not in seen_gaps:
             seen_gaps.add(ans.gap_id)
             gap_ids.append(ans.gap_id)
 
@@ -876,10 +884,15 @@ def derive_unit_status(
     for step in skill.required_steps:
         ans = answers.get(step.id)
         if ans is None:
+            if step.id in resolved_step_ids:
+                step_results.append(StepCheckResult(step_id=step.id, satisfied=True, matched_accepts=["gap_resolved"]))
+                continue
             missing_steps.append(step.id)
             step_results.append(StepCheckResult(step_id=step.id, satisfied=False, reason="missing step answer"))
             continue
         res = validate_step_answer(store, run_id, step, ans, skill.id)
+        if not res.satisfied and step.id in resolved_step_ids:
+            res = StepCheckResult(step_id=step.id, satisfied=True, matched_accepts=["gap_resolved"])
         step_results.append(res)
         if not res.satisfied:
             invalid_steps[step.id] = res.reason

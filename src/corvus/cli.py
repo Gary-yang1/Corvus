@@ -824,6 +824,59 @@ def review(
         console.print(f"[green]✓[/green] {hyp_id} → {verdicts[0]} (review r{rec.id:04d})")
 
 
+@app.command()
+def gaps(
+    resolve: Optional[list[str]] = typer.Option(None, "--resolve", metavar="GAP_ID",
+                                                help="Resolve/waive specific gap ID(s) (repeatable)"),
+    resolve_all: bool = typer.Option(False, "--resolve-all",
+                                     help="Resolve all open gaps (or all under --unit / --hyp)"),
+    unit: Optional[str] = typer.Option(None, "--unit", help="Filter or resolve gaps for one unit"),
+    hyp: Optional[str] = typer.Option(None, "--hyp", help="Filter or resolve gaps for one hypothesis"),
+    reason: Optional[str] = typer.Option(None, "--reason", help="Audit reason required when resolving gaps"),
+    actor: str = typer.Option("cli", "--actor", help="Reviewer identity recorded in gap_resolutions"),
+    all_history: bool = typer.Option(False, "--all", help="Include already-resolved gaps in listing"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """List unresolved gaps, or explicitly resolve/waive them with a signed reason."""
+    from .review import open_gaps, resolve_gaps
+    with _open(workspace) as ws:
+        if resolve or resolve_all:
+            if not (reason and reason.strip()):
+                _fail("--reason is required when resolving gaps")
+            try:
+                rep = resolve_gaps(
+                    ws.store, ws.run_id, resolve,
+                    unit_id=unit, hyp_id=hyp, resolve_all=resolve_all,
+                    reviewer=actor, reason=reason,
+                )
+            except (KeyError, ValueError) as exc:
+                _fail(str(exc))
+            console.print(
+                f"[green]✓[/green] resolved {len(rep.resolved_gap_ids)} gap(s) · "
+                f"re-derived {len(rep.updated_units)} unit(s) · "
+                f"re-scored {len(rep.updated_hypotheses)} hypothesis(es)"
+            )
+            for hid, old_s, new_s in rep.updated_hypotheses:
+                if new_s != old_s:
+                    console.print(f"  {hid}: score {old_s:.2f} → {new_s:.2f}")
+            _print_status(ws)
+            return
+
+        resolutions = ws.store.list_gap_resolutions()
+        if hyp and not all_history:
+            rows = open_gaps(ws.store, ws.store.get_hypothesis(hyp))
+        else:
+            rows = ws.store.list_gaps(unit_id=unit, hyp_id=hyp, include_resolved=all_history)
+        table = Table("gap", "unit / hyp", "step", "type", "status", "need", title=f"{ws.run_id} · gaps")
+        table.columns[0].no_wrap = True
+        for g in rows:
+            res = resolutions.get(g.id)
+            st = f"resolved ({res['resolved_by']})" if res else "open"
+            owner = g.unit_id or g.hyp_id or "-"
+            table.add_row(g.id, owner, g.step_id or "-", g.type, st, (g.need or "")[:72])
+        console.print(table)
+
+
 # ---------------------------------------------------------------- report / graph
 
 @app.command()

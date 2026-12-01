@@ -447,6 +447,25 @@ def test_full_lifecycle_6_stage_e2e_workbench_and_offline_parity(tmp_path: Path)
         units_restored = {u["case_id"]: u for u in state_restored["units"] if u.get("case_id")}
         assert units_restored[prev_case["case_id"]]["stale"] is False
         assert units_restored[share_case["case_id"]]["stale"] is False
+
+        # Resolve archivedTitle gap via POST /api/gaps/resolve and confirm hypothesis unlocks
+        code, gap_res = _http_json(
+            f"{httpd.url}/api/gaps/resolve",
+            method="POST",
+            payload={"hyp_id": gap_case["case_id"], "reason": "accepted runtime assumption", "actor": "alice"},
+        )
+        assert code == 200 and len(gap_res["report"]["resolved_gap_ids"]) >= 1
+        code, confirm_after = _http_json(
+            f"{httpd.url}/api/reviews",
+            method="POST",
+            payload={
+                "hyp_id": gap_case["case_id"],
+                "verdict": "confirmed",
+                "reason": "confirmed after resolving gap",
+                "reviewer": "alice",
+            },
+        )
+        assert code == 200 and confirm_after["review"]["verdict"] == "confirmed"
     finally:
         httpd.shutdown()
         httpd.server_close()

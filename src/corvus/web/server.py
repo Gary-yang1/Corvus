@@ -23,7 +23,7 @@ from ..mcp_broker import ToolBroker, default_adapters
 from ..models import Convention, RunStatus, UnitStatus
 from ..prefilter import include_excluded_unit
 from ..report import render_json_report, render_markdown_report
-from ..review import GapBlockedError, ReviewConflict, load_skills, submit_review, sync_findings
+from ..review import GapBlockedError, ReviewConflict, load_skills, resolve_gaps, submit_review, sync_findings
 from ..scheduler import BlackboardScheduler, GateBlockedError
 from ..store import BlackboardStore
 from ..summaries import enqueue_hot_summary_tasks, invalidate_summary, make_summary_handler, restore_summary
@@ -430,6 +430,10 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
             self._handle_run(body)
             return
 
+        if path == "/api/gaps/resolve":
+            self._handle_gaps_resolve(body)
+            return
+
         parts = [unquote(p) for p in path.split("/") if p]
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "units" and parts[3] == "include":
             self._handle_unit_include(parts[2], body)
@@ -650,6 +654,33 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
             "ok": True,
             "revision": revision,
             "summary": summary.model_dump(mode="json"),
+        })
+
+    def _handle_gaps_resolve(self, body: dict[str, Any]) -> None:
+        gap_ids = [str(g) for g in (body.get("gap_ids") or [])] or None
+        unit_id = str(body["unit_id"]) if body.get("unit_id") else None
+        hyp_id = str(body["hyp_id"]) if body.get("hyp_id") else None
+        resolve_all = bool(body.get("resolve_all", False))
+        reason = str(body.get("reason") or "").strip()
+        actor = str(body.get("actor") or "web").strip()
+        with self._open_store() as store:
+            try:
+                rep = resolve_gaps(
+                    store, self.server.run_id, gap_ids,
+                    unit_id=unit_id, hyp_id=hyp_id, resolve_all=resolve_all,
+                    reviewer=actor, reason=reason,
+                )
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc), "code": "not_found"})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "invalid_request"})
+                return
+            revision = store.current_revision(self.server.run_id)
+        self._send_json(HTTPStatus.OK, {
+            "ok": True,
+            "revision": revision,
+            "report": rep.model_dump(mode="json"),
         })
 
     def _handle_run(self, body: dict[str, Any]) -> None:

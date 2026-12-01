@@ -128,11 +128,20 @@ def test_discover_override_version_match_and_lock(tmp_path):
 
 
 def test_glob_matching():
+    from corvus.config import SourceConfig
+
     assert path_matches("src/main/java/A.java", ["src/main/**"])
     assert path_matches("application.yml", ["**/application*.yml"])
     assert path_matches("a/b/application-dev.yml", ["**/application*.yml"])
     assert path_matches("pom.xml", ["pom.xml"]) and not path_matches("sub/pom.xml", ["pom.xml"])
     assert not path_matches("src/test/A.java", ["src/main/**"])
+
+    # Default multi-module Maven/Gradle scope matches root + nested modules while excluding nested tests
+    scope = SourceConfig().scope
+    for rel in ("pom.xml", "core/pom.xml", "src/main/java/A.java", "core/src/main/java/B.java", "app/build.gradle.kts"):
+        assert path_matches(rel, scope["include"]) and not path_matches(rel, scope["exclude"])
+    for rel in ("src/test/java/T.java", "core/src/test/java/T.java", "core/target/generated/X.java"):
+        assert path_matches(rel, scope["exclude"])
 
 
 def test_copy_snapshot_readonly_deterministic_and_filtered(tmp_path):

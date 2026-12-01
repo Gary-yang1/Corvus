@@ -374,3 +374,17 @@ def test_cli_challenge_custom_model_binary_and_auto_review(tmp_path: Path):
     # Targeted --hyp --rerun re-challenges only that hypothesis and never overwrites existing reviews
     out3 = cli("challenge", "--adapter", "mock", "--hyp", confirm_hyp.id, "--rerun", "--auto-dismiss", "-w", ws)
     assert "enqueued=1" in out3 and "skipped_reviewed=1" in out3
+
+    # Gap resolution CLI: list open gap, resolve with signed reason, unlock partial -> complete & score > 0.55, confirm!
+    gap_list = cli("gaps", "-w", ws)
+    assert "G-block-ch" in gap_list and "open" in gap_list
+    cli("review", gap_hyp.id, "--confirm", "--reason", "try before resolve", "-w", ws, code=3)
+    res_out = cli("gaps", "--hyp", gap_hyp.id, "--resolve-all", "--reason", "accepted default config", "--actor", "alice", "-w", ws)
+    assert "resolved 1 gap(s)" in res_out
+    with open_store(ws) as store:
+        assert store.list_gaps(unit_id=gap_hyp.unit_id) == []
+        assert len(store.list_gaps(unit_id=gap_hyp.unit_id, include_resolved=True)) == 1
+        assert store.get_unit(gap_hyp.unit_id).status == "complete"
+        assert store.get_hypothesis(gap_hyp.id).score > 0.55
+    assert "→ confirmed" in cli("review", gap_hyp.id, "--confirm", "--reason", "verified after gap resolution", "-w", ws)
+    assert "resolved (alice)" in cli("gaps", "--all", "-w", ws)

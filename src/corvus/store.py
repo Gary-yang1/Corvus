@@ -169,6 +169,9 @@ CREATE TABLE IF NOT EXISTS findings (
 CREATE TABLE IF NOT EXISTS gaps (
     id TEXT PRIMARY KEY, unit_id TEXT, hyp_id TEXT, step_id TEXT, type TEXT NOT NULL, need TEXT
 );
+CREATE TABLE IF NOT EXISTS gap_resolutions (
+    gap_id TEXT PRIMARY KEY, resolved_by TEXT NOT NULL, reason TEXT NOT NULL, resolved_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS usage_stats (
     skill_id TEXT NOT NULL, task_type TEXT NOT NULL, model TEXT NOT NULL, tokens_p50 INTEGER NOT NULL,
     tokens_p90 INTEGER NOT NULL, samples INTEGER NOT NULL, PRIMARY KEY (skill_id, task_type, model)
@@ -573,13 +576,66 @@ class BlackboardStore:
     def insert_gap(self, gap: GapRecord) -> None:
         self._write("gaps", [gap])
 
-    def list_gaps(self, unit_id: str | None = None, hyp_id: str | None = None) -> list[GapRecord]:
+    def _ensure_gap_resolutions_table(self) -> None:
+        has = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gap_resolutions'"
+        ).fetchone()
+        if has is None:
+            with self.transaction(immediate=True):
+                self.conn.execute(
+                    "CREATE TABLE IF NOT EXISTS gap_resolutions ("
+                    "gap_id TEXT PRIMARY KEY, resolved_by TEXT NOT NULL, reason TEXT NOT NULL, resolved_at TEXT NOT NULL)"
+                )
+
+    def resolve_gap(self, gap_id: str, *, resolved_by: str, reason: str, resolved_at: str) -> None:
+        self._ensure_gap_resolutions_table()
+        exists = self.conn.execute("SELECT 1 FROM gaps WHERE id=?", (gap_id,)).fetchone()
+        if exists is None:
+            raise KeyError(f"gap '{gap_id}' not found")
+        with self.transaction(immediate=True):
+            self.conn.execute(
+                "INSERT INTO gap_resolutions (gap_id, resolved_by, reason, resolved_at) VALUES (?,?,?,?) "
+                "ON CONFLICT (gap_id) DO UPDATE SET resolved_by=excluded.resolved_by, "
+                "reason=excluded.reason, resolved_at=excluded.resolved_at",
+                (gap_id, resolved_by, reason, resolved_at),
+            )
+
+    def resolved_gap_ids(self) -> set[str]:
+        has = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gap_resolutions'"
+        ).fetchone()
+        if has is None:
+            return set()
+        return {r[0] for r in self.conn.execute("SELECT gap_id FROM gap_resolutions").fetchall()}
+
+    def list_gap_resolutions(self) -> dict[str, dict[str, str]]:
+        has = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gap_resolutions'"
+        ).fetchone()
+        if has is None:
+            return {}
+        return {
+            r["gap_id"]: {
+                "resolved_by": r["resolved_by"],
+                "reason": r["reason"],
+                "resolved_at": r["resolved_at"],
+            }
+            for r in self.conn.execute("SELECT gap_id, resolved_by, reason, resolved_at FROM gap_resolutions").fetchall()
+        }
+
+    def list_gaps(
+        self, unit_id: str | None = None, hyp_id: str | None = None, *, include_resolved: bool = False,
+    ) -> list[GapRecord]:
         sql, params = "SELECT * FROM gaps WHERE 1=1", []
         if unit_id:
             sql, params = sql + " AND unit_id=?", [*params, unit_id]
         if hyp_id:
             sql, params = sql + " AND hyp_id=?", [*params, hyp_id]
-        return self._select(GapRecord, sql + " ORDER BY rowid", params)
+        gaps = self._select(GapRecord, sql + " ORDER BY rowid", params)
+        if include_resolved:
+            return gaps
+        resolved = self.resolved_gap_ids()
+        return [g for g in gaps if g.id not in resolved] if resolved else gaps
 
     # ------------------------------------------------------------ append-only: reviews
 

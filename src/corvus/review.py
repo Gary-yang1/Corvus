@@ -9,9 +9,10 @@ so it cannot go stale; the `findings` rows keep only what must survive: the stab
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .models import (
     AuditRun,
@@ -292,3 +293,123 @@ def batch_review_by_root(
             if blocked:
                 raise GapBlockedError("整批裁决未写入：" + " ".join(blocked))
         return [submit_review(store, run_id, h.id, verdict, reason, reviewer) for h in hyps]
+
+
+class GapResolutionReport(BaseModel):
+    resolved_gap_ids: list[str] = Field(default_factory=list)
+    updated_units: dict[str, str] = Field(default_factory=dict)
+    updated_hypotheses: list[tuple[str, float, float]] = Field(default_factory=list)
+    reviewer: str = ""
+    reason: str = ""
+
+
+def resolve_gaps(
+    store: BlackboardStore,
+    run_id: str,
+    gap_ids: list[str] | None = None,
+    *,
+    unit_id: str | None = None,
+    hyp_id: str | None = None,
+    resolve_all: bool = False,
+    reviewer: str = "cli",
+    reason: str = "",
+) -> GapResolutionReport:
+    """Explicitly resolve/waive open gaps with an audit trail, re-deriving affected units and scores."""
+    from .scoring import compute_hypothesis_score
+    from .validator import derive_unit_status
+
+    if not reason.strip() or not reviewer.strip():
+        raise ValueError("消解 Gap 的理由与署名不能为空")
+
+    store.get_run(run_id)
+    open_all = store.list_gaps()
+    open_by_id = {g.id: g for g in open_all}
+
+    selected: list[GapRecord] = []
+    seen: set[str] = set()
+
+    def _add(g: GapRecord) -> None:
+        if g.id not in seen:
+            seen.add(g.id)
+            selected.append(g)
+
+    if gap_ids:
+        missing = [gid for gid in gap_ids if gid not in open_by_id]
+        if missing:
+            raise KeyError(f"open gap(s) not found: {', '.join(missing)}")
+        for gid in gap_ids:
+            _add(open_by_id[gid])
+    elif hyp_id:
+        hyp = store.get_hypothesis(hyp_id)
+        for g in open_gaps(store, hyp):
+            _add(g)
+    elif unit_id:
+        for g in store.list_gaps(unit_id=unit_id):
+            _add(g)
+    elif resolve_all:
+        for g in open_all:
+            _add(g)
+    else:
+        raise ValueError("specify gap_ids, unit_id, hyp_id, or resolve_all=True")
+
+    now_iso = datetime.now(UTC).isoformat()
+    affected_unit_ids: set[str] = set()
+    for g in selected:
+        store.resolve_gap(g.id, resolved_by=reviewer.strip(), reason=reason.strip(), resolved_at=now_iso)
+        if g.unit_id:
+            affected_unit_ids.add(g.unit_id)
+        if g.hyp_id:
+            try:
+                affected_unit_ids.add(store.get_hypothesis(g.hyp_id).unit_id)
+            except KeyError:
+                pass
+
+    skills = load_skills(store, run_id)
+    updated_units: dict[str, str] = {}
+    for uid in sorted(affected_unit_ids):
+        unit = store.get_unit(uid)
+        spec = skills.get(unit.skill_id)
+        if spec is None:
+            continue
+        res = derive_unit_status(store, run_id, uid, spec, persist=True)
+        updated_units[uid] = f"{res.status}/{res.conclusion}"
+
+    # Recompute scores for all hypotheses under affected units so unlocked scores rise above the 0.55 gap cap
+    summaries_by_id = {s.id: s for s in store.list_summaries()}
+    challenges_by_hyp: dict[str, ChallengeRecord] = {}
+    for ch in store.list_challenges():
+        if ch.target_type == "hypothesis":
+            challenges_by_hyp[ch.target_id] = ch
+
+    updated_hyps: list[tuple[str, float, float]] = []
+    for uid in sorted(affected_unit_ids):
+        uses = store.list_summary_uses(unit_id=uid)
+        for hyp in store.list_hypotheses(unit_id=uid):
+            links = store.list_hyp_evidence(hyp.id)
+            evs = [e for e in store.list_evidence([lnk.evidence_id for lnk in links]) if e.status == "verified"]
+            used_sum_ids = {u.summary_id for u in uses if u.hyp_id in (None, hyp.id)}
+            summary_disputed = any(
+                summaries_by_id[sid].status in ("disputed", "superseded")
+                for sid in used_sum_ids
+                if sid in summaries_by_id
+            )
+            has_gap = bool(open_gaps(store, hyp))
+            new_score = compute_hypothesis_score(
+                hyp,
+                evs,
+                challenge=challenges_by_hyp.get(hyp.id),
+                summary_disputed=summary_disputed,
+                has_gap=has_gap,
+            )
+            old_score = hyp.score
+            if new_score != old_score:
+                store.update_hypothesis(hyp.id, score=new_score)
+            updated_hyps.append((hyp.id, old_score, new_score))
+
+    return GapResolutionReport(
+        resolved_gap_ids=[g.id for g in selected],
+        updated_units=updated_units,
+        updated_hypotheses=updated_hyps,
+        reviewer=reviewer.strip(),
+        reason=reason.strip(),
+    )

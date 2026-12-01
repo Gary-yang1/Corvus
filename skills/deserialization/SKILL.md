@@ -24,7 +24,7 @@ prefilter:
     - "com.alibaba.fastjson.JSON#parseObject"
     - "com.fasterxml.jackson.databind.ObjectMapper#readValue"
     - "org.yaml.snakeyaml.Yaml#load"
-  config_patterns: ["pom.xml", "build.gradle", "**/application*.yml", "**/application*.properties"]
+  config_patterns: ["**/pom.xml", "**/build.gradle", "**/build.gradle.kts", "**/application*.yml", "**/application*.properties"]
   slice_depth: 10
 
 required_steps:
@@ -54,8 +54,9 @@ summary_schema:
 
 incremental:
   global_sensitive:
-    - "pom.xml"
-    - "build.gradle"
+    - "**/pom.xml"
+    - "**/build.gradle"
+    - "**/build.gradle.kts"
     - "**/application*.yml"
     - "**/application*.properties"
     - "**/*ObjectInputStream*.java"
@@ -82,8 +83,10 @@ max_followup_depth: 2
   - 原生 `ObjectInputStream#readObject()`、`XMLDecoder#readObject()`、SnakeYAML 1.x `new Yaml().load()` **默认即允许任意类实例化**；
   - `JSON.parse(str)` 或 `JSON.parseObject(str)`（未指定具体非多态目标 Class，或传入 `Feature.SupportAutoType`）允许 `@type` 指定任意类。
 - **`trace_payload_source`**：特别注意 `Filter#doFilter`、`Cookie` 解码（Base64 → GZIP → `byte[]` → `ObjectInputStream`）和自定义 `HttpMessageConverter`，不要只看 `@RestController`。
-- **`check_type_whitelist`**：检查是否继承 `ObjectInputStream` 重写了 `resolveClass`（黑名单极易被新 Gadget 绕过，只有严格包名/类名白名单才算有效控制）。
-- **`verify_dep_and_gadget`**：必须在 `pom.xml` 或依赖清单中提取组件版本作为 `config` 证据（例如 `fastjson 1.2.47`、`commons-collections 3.2.1`）。若依赖版本在外部父 POM 中未随附，必须登记 `Gap`。
+- **`check_type_whitelist`**：检查是否继承 `ObjectInputStream` 重写了 `resolveClass` 或显式设置了 `ObjectInputFilter`（黑名单极易被新 Gadget 绕过，只有严格包名/类名白名单才算有效控制）。若代码默认未设白名单，可直接基于默认源码定性；**不要**因为仓库里缺少“生产部署侧自定义 XML / JVM `-Djdk.serialFilter` / 网络防火墙策略”而登记阻断性 `Gap`，将其写入回答的前提说明即可。
+- **`verify_dep_and_gadget`**：在 `pom.xml` / `build.gradle` 或依赖清单中提取组件版本作为 `config` 证据（例如 `fastjson 1.2.47`、`commons-collections 3.2.1`）。
+  - 仅当**漏洞本身依赖具体三方库版本判定**（如 Fastjson/Jackson 特定历史绕过）且父 POM/版本号在快照中确实缺失时，才登记 `Gap`；
+  - 对原生 `ObjectInputStream#readObject` 等默认不限类型的反序列化缺陷，源码已确认存在无白名单反序列化时，部署侧运行期是否额外引入第三方 gadget 类库属于利用前提说明，写入 `answer` / `claim` 即可，**无需**登记阻断性 `Gap`。
 
 ## 方法摘要提取指南 (Summarize)
 - 对公共解码/反序列化工具方法（如 `SerialUtils#decode(String)`）：记录入参到反序列化器的变换链（`base64_decode → gzip_decode → raw_bytes`）以及是否设置了类型控制（`type_control`）。

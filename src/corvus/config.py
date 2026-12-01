@@ -25,8 +25,15 @@ class SourceConfig(_Section):
     repo: str = "."
     commit: str = ""
     scope: dict[str, list[str]] = Field(default_factory=lambda: {
-        "include": ["src/main/**", "pom.xml", "build.gradle", "**/application*.yml", "**/application*.properties"],
-        "exclude": ["src/test/**", "**/generated/**"],
+        "include": [
+            "**/src/main/**",
+            "**/pom.xml",
+            "**/build.gradle",
+            "**/build.gradle.kts",
+            "**/application*.yml",
+            "**/application*.properties",
+        ],
+        "exclude": ["**/src/test/**", "**/generated/**"],
     })
 
 

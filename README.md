@@ -150,7 +150,11 @@ corvus show <HYP_ID> -w .corvus-audit
 corvus review <HYP_ID> --interactive -w .corvus-audit
 corvus review <HYP_ID> --confirm --reason "Unvalidated HTTP param reaches Runtime.exec" -w .corvus-audit
 
-# Launch the live web workbench (bind 0.0.0.0 for remote hosts)
+# Inspect or explicitly resolve/waive open gaps with an audit trail (unlocks partial units & score cap)
+corvus gaps -w .corvus-audit
+corvus gaps --resolve-all --reason "Accepted default deployment configuration" -w .corvus-audit
+
+# Launch the live web workbench (auto-syncs CLI changes every 5s; bind 0.0.0.0 for remote hosts)
 corvus serve --host 0.0.0.0 --port 8765 -w .corvus-audit
 
 # Export standalone offline HTML graph and Markdown / JSON reports
@@ -234,7 +238,8 @@ Inspect built-in skills with `corvus skills list` and `corvus skills show <id>`.
 | `corvus challenge --adapter codex --model ... -w <ws>` | Run blind Challenge on existing hypotheses with custom adapter/model (`--auto-dismiss`, `--auto-confirm`, `--rerun`) |
 | `corvus status -w <ws>` | Show unit coverage, hypothesis queue, and root-cause merged findings |
 | `corvus review / show -w <ws>` | Inspect evidence chains and record human verdicts (`--interactive` TUI supported) |
-| `corvus serve -w <ws>` | Launch the live 4-view dual-graph web workbench |
+| `corvus gaps [--resolve-all --reason ...] -w <ws>` | List open gaps or explicitly waive/resolve them with signed audit trail |
+| `corvus serve -w <ws>` | Launch the live 4-view dual-graph web workbench (with auto-sync) |
 | `corvus graph / report -w <ws>` | Export standalone offline HTML graph and Markdown / JSON reports |
 | `corvus tools jdk / doctor` | Manage multi-JDK profiles and check decompiler / toolchain readiness |
 | `corvus eval all --adapter mock` | Run automated benchmark gates across the 4 bundled fixture apps |
