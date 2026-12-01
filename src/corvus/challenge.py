@@ -47,7 +47,7 @@ from .models import (
 from .scoring import compute_hypothesis_score
 from .store import BlackboardStore
 from .summaries import InvalidationReport, invalidate_summary
-from .validator import EvidenceInput, Rejection, VerifiedEvidence, verify_evidence
+from .validator import EvidenceInput, Rejection, VerifiedEvidence, build_relevance_context, verify_evidence
 
 
 class ChallengeResult(BaseModel):
@@ -135,6 +135,8 @@ def _verify_counter_evidences(
 ) -> list[tuple[str, VerifiedEvidence]]:
     """Verify counter-evidences against disk/index before acquiring a SQLite write transaction."""
     in_scope = {f.path for f in store.list_files() if f.in_scope} or None
+    has_source_items = unit_id is not None and any(str(item.kind) != "tool" for item in out.evidence)
+    rel_ctx = build_relevance_context(store, unit_id) if has_source_items else None
     verified: list[tuple[str, VerifiedEvidence]] = []
     for item in out.evidence:
         if item.kind in ("code", "config") and src_root is None:
@@ -146,6 +148,7 @@ def _verify_counter_evidences(
             EvidenceInput(**item.model_dump(mode="json")),
             unit_id=unit_id,
             in_scope_paths=in_scope,
+            relevance_ctx=rel_ctx,
         )
         if isinstance(res, Rejection):
             continue
@@ -198,6 +201,7 @@ def run_challenge_for_hypothesis(
     attempt_ref: str | None = None,
     attempt_token: str = "",
     model: str = "",
+    timeout_s: int = 600,
     events: ExploreEventRecorder | None = None,
     prune_score_threshold: float = 0.20,
 ) -> ChallengeResult:
@@ -219,6 +223,7 @@ def run_challenge_for_hypothesis(
         system=prompt.system,
         user=prompt.user,
         model=eff_model,
+        timeout_s=timeout_s,
         run_dir=broker.run.run_dir if broker else None,
         attempt_token=attempt_token,
         context={"target_type": "hypothesis", "target_id": hyp.id, "skill_id": skill.id},
@@ -557,6 +562,7 @@ def make_challenge_handler(
     force_invalidate: bool = False,
     confirm_over: int = 20,
     model: str = "",
+    timeout_s: int = 600,
 ):
     """Build a T10 `BlackboardScheduler(challenge_handler=...)` callback for both hypotheses and summaries."""
     def handler(
@@ -603,7 +609,7 @@ def make_challenge_handler(
         return run_challenge_for_hypothesis(
             store, run_id, hyp.id, skill, active_refs, adapter, broker,
             src_root=src_root, attempt_ref=attempt_ref, attempt_token=attempt_token,
-            model=model, events=events,
+            model=model, timeout_s=timeout_s, events=events,
         )
 
     return handler

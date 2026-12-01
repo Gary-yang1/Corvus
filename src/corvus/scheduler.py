@@ -48,7 +48,7 @@ from .models import (
     UnitConclusion,
     UnitStatus,
 )
-from .planner import PlanEstimate, build_plan
+from .planner import PlanEstimate, build_plan, record_usage_stats
 from .scoring import compute_hypothesis_score, compute_path_key, compute_root_key
 from .store import BlackboardStore
 from .tools.protocol import RunContext
@@ -137,6 +137,20 @@ class ScheduleSummary:
     tokens_used: int = 0
     budget_wind_down: bool = False
     budget_exhausted: bool = False
+    recovered_tasks: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ChallengeBatchSummary:
+    run_id: str
+    enqueued: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    refuted: int = 0
+    not_found: int = 0
+    undetermined: int = 0
+    tokens_used: int = 0
+    target_hyp_ids: list[str] = field(default_factory=list)
     recovered_tasks: list[str] = field(default_factory=list)
 
 
@@ -1582,5 +1596,117 @@ class BlackboardScheduler:
             tokens_used=self._used_tokens(self.store),
             budget_wind_down=budget_wind_down,
             budget_exhausted=budget_exhausted,
+            recovered_tasks=recovered,
+        )
+
+    def run_challenges(
+        self,
+        hyp_ids: list[str] | None = None,
+        *,
+        rerun: bool = False,
+        concurrency: int | None = None,
+    ) -> ChallengeBatchSummary:
+        """Run blind Challenge tasks on existing hypotheses without touching Analyze units or budgets."""
+        if self.challenge_handler is None:
+            raise RuntimeError("challenge_handler is required to run blind challenges")
+
+        recovered = self.recover_stale_attempts()
+        all_hyps = {h.id: h for h in self.store.list_hypotheses()}
+        if hyp_ids:
+            missing = [hid for hid in hyp_ids if hid not in all_hyps]
+            if missing:
+                raise KeyError(f"unknown hypothesis id(s): {', '.join(missing)}")
+            selected = [all_hyps[hid] for hid in dict.fromkeys(hyp_ids)]
+        else:
+            selected = [
+                h for h in all_hyps.values()
+                if h.status in (HypStatus.pending_review, HypStatus.pending_challenge, HypStatus.draft)
+            ]
+
+        existing_challenged = {
+            c.target_id for c in self.store.list_challenges()
+            if c.target_type == "hypothesis"
+        }
+        to_run = selected if rerun else [h for h in selected if h.id not in existing_challenged]
+
+        existing_dedups = {t.dedup_key for t in self.store.list_tasks(type=TaskType.challenge)}
+        enqueued_ids: list[str] = []
+        for hyp in to_run:
+            base_key = f"challenge:hypothesis:{hyp.id}"
+            dedup_key = base_key
+            if dedup_key in existing_dedups:
+                n = 2
+                while f"{base_key}:r{n}" in existing_dedups:
+                    n += 1
+                dedup_key = f"{base_key}:r{n}"
+            existing_dedups.add(dedup_key)
+            tid = f"T-ch-{_short_hash(dedup_key)}"
+            if self.store.enqueue_task(TaskRecord(
+                id=tid,
+                type=TaskType.challenge,
+                unit_id=hyp.unit_id,
+                symbol_id=hyp.id,
+                depth=0,
+                question=hyp.claim,
+                dedup_key=dedup_key,
+                status=TaskStatus.pending,
+                attempts_left=1,
+            )):
+                enqueued_ids.append(tid)
+
+        tokens_before = self._used_tokens(self.store)
+        max_workers = max(1, int(concurrency or self.config.concurrency.get("agents", 2)))
+        prev_status = self.store.get_run(self.run_id).status
+        if enqueued_ids:
+            self.store.update_run_status(self.run_id, RunStatus.running)
+            in_flight: set[Future[None]] = set()
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                while True:
+                    done = {f for f in in_flight if f.done()}
+                    for f in done:
+                        in_flight.remove(f)
+                        f.result()
+                    dispatched = False
+                    while len(in_flight) < max_workers:
+                        claimed = self._claim_next_task(self.store, (TaskType.challenge,))
+                        if claimed is None:
+                            break
+                        task, db_no, logical_no, _ = claimed
+                        in_flight.add(pool.submit(self._run_claimed_task, task, db_no, logical_no))
+                        dispatched = True
+                    if in_flight:
+                        wait(in_flight, return_when=FIRST_COMPLETED)
+                        continue
+                    if not dispatched:
+                        break
+            target_run_status = prev_status if prev_status == RunStatus.closed else RunStatus.review_pending
+            self.store.update_run_status(self.run_id, target_run_status)
+            record_usage_stats(self.store, self.run_id)
+
+        tasks_by_id = {t.id: t for t in self.store.list_tasks(type=TaskType.challenge)}
+        succeeded = sum(1 for tid in enqueued_ids if tid in tasks_by_id and tasks_by_id[tid].status == TaskStatus.succeeded)
+        failed = sum(1 for tid in enqueued_ids if tid in tasks_by_id and tasks_by_id[tid].status == TaskStatus.failed)
+
+        latest_by_hyp: dict[str, str] = {}
+        for ch in self.store.list_challenges():
+            if ch.target_type == "hypothesis":
+                latest_by_hyp[ch.target_id] = str(ch.verdict)
+
+        target_ids = [h.id for h in selected]
+        ran_ids = {h.id for h in to_run}
+        refuted = sum(1 for hid in ran_ids if latest_by_hyp.get(hid) == "refuted")
+        not_found = sum(1 for hid in ran_ids if latest_by_hyp.get(hid) == "not_found")
+        undetermined = sum(1 for hid in ran_ids if latest_by_hyp.get(hid) == "undetermined")
+
+        return ChallengeBatchSummary(
+            run_id=self.run_id,
+            enqueued=len(enqueued_ids),
+            succeeded=succeeded,
+            failed=failed,
+            refuted=refuted,
+            not_found=not_found,
+            undetermined=undetermined,
+            tokens_used=max(0, self._used_tokens(self.store) - tokens_before),
+            target_hyp_ids=target_ids,
             recovered_tasks=recovered,
         )

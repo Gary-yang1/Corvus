@@ -127,9 +127,16 @@ corvus run \
 corvus run --adapter claude --no-challenge --accept-plan --resume -w .corvus-audit
 ```
 
-### 3. Review, Visualization & Report Export
+### 3. Retroactive Blind Challenge, Review, Visualization & Report Export
 
 ```bash
+# Run standalone blind Challenge on pending hypotheses with a custom adapter/model
+corvus challenge --adapter codex --model gpt-5.4 -w .corvus-audit
+corvus challenge --adapter claude --model opus --auto-dismiss -w .corvus-audit
+
+# Blind Challenge + automated review (auto-dismiss refuted, auto-confirm gap-free not_found >= 0.75)
+corvus challenge --adapter codex --model gpt-5.4 --auto-dismiss --auto-confirm --min-score 0.75 -w .corvus-audit
+
 # Check coverage, hypotheses, and root-cause merged findings
 corvus status -w .corvus-audit
 
@@ -224,6 +231,7 @@ Inspect built-in skills with `corvus skills list` and `corvus skills show <id>`.
 | `corvus recon -w <ws>` | Run Recon agent to detect stack conventions and reference docs |
 | `corvus conventions --confirm-all -w <ws>` | Set and confirm project conventions to satisfy the run gate |
 | `corvus run --adapter claude -w <ws>` | Run multi-agent scheduler (`--model`, `--challenge-adapter`, `--resume`, `--accept-plan`) |
+| `corvus challenge --adapter codex --model ... -w <ws>` | Run blind Challenge on existing hypotheses with custom adapter/model (`--auto-dismiss`, `--auto-confirm`, `--rerun`) |
 | `corvus status -w <ws>` | Show unit coverage, hypothesis queue, and root-cause merged findings |
 | `corvus review / show -w <ws>` | Inspect evidence chains and record human verdicts (`--interactive` TUI supported) |
 | `corvus serve -w <ws>` | Launch the live 4-view dual-graph web workbench |

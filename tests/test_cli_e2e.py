@@ -275,3 +275,102 @@ def test_runtime_config_strips_mock_model_and_applies_cli_model_overrides(tmp_pa
         assert cfg_override.agents["summarize"].model == "claude-sonnet-4-6"
         assert cfg_override.agents["recon"].model == "claude-sonnet-4-6"
         assert cfg_override.agents["challenge"].model == "gpt-5.4"
+
+
+def test_cli_challenge_custom_model_binary_and_auto_review(tmp_path: Path):
+    import stat
+    import sys
+
+    ws = tmp_path / "ws"
+    cli("init", SAMPLE, "--skills", "cmd-injection", "--workspace", ws)
+    cli("conventions", "--confirm-all", "-w", ws)
+    cli("run", "--adapter", "mock", "--no-challenge", "-w", ws)
+
+    with open_store(ws) as store:
+        hyps = store.list_hypotheses()
+        assert len(hyps) == 3 and store.list_challenges() == []
+        # Record a real tool_call so `not_found` has a real tool_call_id, and pick one hyp to refute + one gap-blocked
+        from corvus.cli import _open
+        with _open(ws) as open_ws:
+            tc = open_ws.broker().invoke("q.filters", {}, attempt_ref="human")
+        refute_hyp = hyps[0]
+        gap_hyp = hyps[1]
+        confirm_hyp = hyps[2]
+        store.insert_gap(
+            __import__("corvus.models", fromlist=["GapRecord"]).GapRecord(
+                id="G-block-ch", unit_id=gap_hyp.unit_id, step_id="locate_exec_sink",
+                type="missing_artifact", need="external helper jar",
+            )
+        )
+        # Grab a real line inside refute_hyp's entry method for verifiable, relevant counter-evidence
+        refute_unit = store.get_unit(refute_hyp.unit_id)
+        ref_sym = store.get_symbol(refute_unit.prefilter["entry_symbol"])
+        assert ref_sym is not None and ref_sym.path and ref_sym.start_line
+        ref_path = ref_sym.path
+        ref_line_no = ref_sym.start_line
+        ref_line = (run_dir(ws) / "src" / ref_path).read_text(encoding="utf-8").splitlines()[ref_line_no - 1]
+
+    # Fake claude CLI that records argv (verifying --model) and returns refuted / not_found per hyp id
+    log_file = tmp_path / "challenge_argv.jsonl"
+    fake_bin = tmp_path / "fake-claude"
+    fake_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"open({str(log_file)!r}, 'a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "prompt = sys.stdin.read()\n"
+        f"if {refute_hyp.id!r} in prompt:\n"
+        "    inner = {\n"
+        "        'verdict': 'refuted',\n"
+        "        'counter_claim': 'verified guard found in source',\n"
+        "        'evidence': [{'key': 'c1', 'kind': 'code', 'path': " + repr(ref_path) + f", 'start_line': {ref_line_no}, 'end_line': {ref_line_no}, 'quote': " + repr(ref_line) + "}],\n"
+        "        'searched': [" + repr(tc.tool_call_id) + "],\n"
+        "    }\n"
+        "else:\n"
+        "    inner = {\n"
+        "        'verdict': 'not_found',\n"
+        "        'counter_claim': 'no sanitizer found',\n"
+        "        'evidence': [],\n"
+        "        'searched': [" + repr(tc.tool_call_id) + "],\n"
+        "    }\n"
+        "out = {'type': 'result', 'subtype': 'success', 'is_error': False, 'total_cost_usd': 0.01,\n"
+        "       'result': json.dumps(inner, ensure_ascii=False),\n"
+        "       'usage': {'input_tokens': 200, 'output_tokens': 50}}\n"
+        "print(json.dumps(out))\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+    out = cli(
+        "challenge",
+        "--adapter", "claude",
+        "--model", "claude-opus-4-6",
+        "--binary", str(fake_bin),
+        "--auto-dismiss",
+        "--auto-confirm",
+        "--min-score", "0.50",
+        "-j", "1",
+        "-w", ws,
+    )
+    assert "enqueued=3" in out and "refuted=1" in out and "not_found=2" in out
+    assert "confirmed=1" in out and "dismissed=1" in out and "gap_blocked=1" in out
+
+    # Confirm custom --model was passed to the custom binary on every invocation
+    argvs = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert len(argvs) == 3
+    assert all(argv[argv.index("--model") + 1] == "claude-opus-4-6" for argv in argvs)
+
+    with open_store(ws) as store:
+        assert store.get_hypothesis(refute_hyp.id).score <= 0.15
+        reviews = {r.hyp_id: r for r in store.list_reviews()}
+        assert reviews[refute_hyp.id].verdict == "dismissed"
+        assert reviews[refute_hyp.id].reviewer == "ai-challenge:claude-opus-4-6"
+        assert reviews[confirm_hyp.id].verdict == "confirmed"
+        assert gap_hyp.id not in reviews  # gap invariant preserved!
+
+    # Without --rerun, already-challenged hypotheses are skipped (enqueued=0)
+    out2 = cli("challenge", "--adapter", "mock", "-w", ws)
+    assert "enqueued=0" in out2
+
+    # Targeted --hyp --rerun re-challenges only that hypothesis and never overwrites existing reviews
+    out3 = cli("challenge", "--adapter", "mock", "--hyp", confirm_hyp.id, "--rerun", "--auto-dismiss", "-w", ws)
+    assert "enqueued=1" in out3 and "skipped_reviewed=1" in out3

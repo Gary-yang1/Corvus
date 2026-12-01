@@ -477,8 +477,16 @@ def _mcp_command() -> str:
     return str(sibling) if sibling.is_file() else "corvus-mcp"
 
 
-def _agent(name: str):
-    return _demo_mock() if name == "mock" else make_adapter(name, mcp_command=_mcp_command())
+def _agent(name: str, *, binary: str | None = None):
+    if name == "mock":
+        return _demo_mock()
+    kwargs: dict[str, Any] = {"mcp_command": _mcp_command()}
+    if binary:
+        kwargs["binary"] = binary
+    try:
+        return make_adapter(name, **kwargs)
+    except KeyError:
+        _fail(f"unknown adapter {name!r} (expected: mock | claude | codex)")
 
 
 def _runtime_config(
@@ -511,6 +519,7 @@ def _scheduler(
     *,
     model: str | None = None,
     challenge_model: str | None = None,
+    challenge_binary: str | None = None,
     challenge: bool = True,
 ):
     from .challenge import make_challenge_handler, make_ranker_handler
@@ -518,12 +527,14 @@ def _scheduler(
     from .summaries import make_summary_handler
 
     main = _agent(adapter)
-    adapters = {"default": main, "challenge": _agent(challenge_adapter)}
+    adapters = {"default": main, "challenge": _agent(challenge_adapter, binary=challenge_binary)}
     skills = ws.skills()
     cfg = _runtime_config(ws, adapter, challenge_adapter, model=model, challenge_model=challenge_model)
     ranker_model = cfg.agents["ranker"].model if "ranker" in cfg.agents else ""
     summary_model = cfg.agents["summarize"].model if "summarize" in cfg.agents else ""
-    challenge_eff_model = cfg.agents["challenge"].model if "challenge" in cfg.agents else ""
+    challenge_cfg = cfg.agents.get("challenge")
+    challenge_eff_model = challenge_cfg.model if challenge_cfg else ""
+    challenge_timeout = challenge_cfg.timeout_s if challenge_cfg else 600
     ranker = make_ranker_handler(skills, ws.src, model=ranker_model) if cfg.prefilter.ranker.get("enabled") else None
     return BlackboardScheduler(
         ws.store, ws.run_dir, cfg, skills, adapters, ws.broker(), run_id=ws.run_id,
@@ -531,7 +542,7 @@ def _scheduler(
                                              model=summary_model)
         if cfg.summaries.enabled else None,
         challenge_handler=make_challenge_handler(ws.src, confirm_over=cfg.summaries.invalidation_confirm_over,
-                                                 model=challenge_eff_model)
+                                                 model=challenge_eff_model, timeout_s=challenge_timeout)
         if challenge else None,
         ranker_handler=ranker,
     )
@@ -588,6 +599,115 @@ def run(
         if isinstance(summary, GateBlockedError):
             _fail(str(summary), code=2)
         console.print(f"[green]✓[/green] run finished: {_summary_text(summary)}")
+        _print_status(ws)
+
+
+@app.command()
+def challenge(
+    adapter: str = typer.Option("codex", "--adapter", help="codex | claude | mock (blind challenge engine)"),
+    model: Optional[str] = typer.Option(None, "--model", help="Custom model for --adapter (empty = CLI default)"),
+    binary: Optional[str] = typer.Option(None, "--binary", help="Custom CLI binary path for --adapter"),
+    hyp: Optional[list[str]] = typer.Option(None, "--hyp", help="Specific hypothesis ID(s) to challenge (repeatable)"),
+    rerun: bool = typer.Option(False, "--rerun", help="Re-challenge hypotheses that already have a challenge record"),
+    auto_dismiss: bool = typer.Option(False, "--auto-dismiss",
+                                      help="Auto-dismiss hypotheses refuted with verified counter-evidence"),
+    auto_confirm: bool = typer.Option(False, "--auto-confirm",
+                                      help="Auto-confirm unrefuted (not_found) gap-free hypotheses >= --min-score"),
+    min_score: float = typer.Option(0.70, "--min-score", min=0.0, max=1.0,
+                                    help="Minimum hypothesis score for --auto-confirm"),
+    actor: Optional[str] = typer.Option(None, "--actor", help="Reviewer identity recorded on auto-reviews"),
+    concurrency: Optional[int] = typer.Option(None, "--concurrency", "-j", min=1, help="Parallel challenge workers"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Run context-isolated blind Challenge on existing hypotheses with a custom adapter/model."""
+    from .review import GapBlockedError, latest_reviews, submit_review
+    with _open(workspace) as ws:
+        sched = _scheduler(
+            ws, "mock", adapter, challenge_model=model, challenge_binary=binary, challenge=True,
+        )
+        stop = threading.Event()
+
+        def watch(progress: Progress, bar) -> None:
+            with BlackboardStore(ws.run_dir / "run.db") as watcher:
+                while not stop.is_set():
+                    _update_progress(progress, bar, watcher)
+                    stop.wait(0.2)
+                _update_progress(progress, bar, watcher)
+
+        with Progress(TextColumn("{task.description}"), BarColumn(), TextColumn("{task.completed}/{task.total}"),
+                      console=console, transient=True) as progress:
+            bar = progress.add_task("challenge", total=1)
+            watcher = threading.Thread(target=watch, args=(progress, bar), daemon=True)
+            watcher.start()
+            try:
+                summary = sched.run_challenges(hyp, rerun=rerun, concurrency=concurrency)
+            except KeyError as exc:
+                summary = exc
+            finally:
+                stop.set()
+                watcher.join()
+        if isinstance(summary, KeyError):
+            _fail(str(summary))
+
+        console.print(
+            f"[green]✓[/green] challenge finished: enqueued={summary.enqueued}, succeeded={summary.succeeded}, "
+            f"failed={summary.failed}, refuted={summary.refuted}, not_found={summary.not_found}, "
+            f"undetermined={summary.undetermined}, tokens_used={summary.tokens_used}"
+        )
+
+        latest_ch: dict[str, Any] = {}
+        for ch in ws.store.list_challenges():
+            if ch.target_type == "hypothesis":
+                latest_ch[ch.target_id] = ch
+
+        if summary.target_hyp_ids:
+            table = Table("hyp", "verdict", "score", "model", "counter_claim", title=f"{ws.run_id} · challenge")
+            table.columns[0].no_wrap = True
+            for hid in summary.target_hyp_ids:
+                h = ws.store.get_hypothesis(hid)
+                ch = latest_ch.get(hid)
+                table.add_row(
+                    hid,
+                    str(ch.verdict) if ch else "-",
+                    f"{h.score:.2f}",
+                    (ch.model or "-") if ch else "-",
+                    ((ch.counter_claim or "")[:72]) if ch else "-",
+                )
+            console.print(table)
+
+        if auto_dismiss or auto_confirm:
+            eff_actor = (actor or "").strip() or f"ai-challenge:{(model or '').strip() or adapter}"
+            existing_reviews = latest_reviews(ws.store)
+            n_confirmed = n_dismissed = n_gap_blocked = n_skipped = 0
+            for hid in summary.target_hyp_ids:
+                if hid in existing_reviews:
+                    n_skipped += 1
+                    continue
+                ch = latest_ch.get(hid)
+                if ch is None:
+                    continue
+                h = ws.store.get_hypothesis(hid)
+                if auto_dismiss and str(ch.verdict) == "refuted":
+                    submit_review(
+                        ws.store, ws.run_id, hid, "dismissed",
+                        f"[challenge {ch.id}] {ch.counter_claim}", eff_actor, expected_prev_review_id=0,
+                    )
+                    n_dismissed += 1
+                elif auto_confirm and str(ch.verdict) == "not_found" and h.score >= min_score:
+                    try:
+                        submit_review(
+                            ws.store, ws.run_id, hid, "confirmed",
+                            f"[challenge {ch.id} not_found, score={h.score:.2f}] {ch.counter_claim}",
+                            eff_actor, expected_prev_review_id=0,
+                        )
+                        n_confirmed += 1
+                    except GapBlockedError:
+                        n_gap_blocked += 1
+            console.print(
+                f"auto-review ({eff_actor}): confirmed={n_confirmed} · dismissed={n_dismissed} · "
+                f"gap_blocked={n_gap_blocked} · skipped_reviewed={n_skipped}"
+            )
+
         _print_status(ws)
 
 

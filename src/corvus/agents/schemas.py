@@ -163,10 +163,18 @@ class FollowupOutput(_Out):
 
 
 class ChallengeOutput(_Out):
-    verdict: ChallengeVerdict
-    counter_claim: str
-    evidence: list[EvidenceItem] = Field(default_factory=list)
-    searched: list[str] = Field(default_factory=list)
+    verdict: ChallengeVerdict = Field(
+        description="refuted（找到可校验源码/配置反证推翻假设）| not_found（独立检索后未发现有效反证）| undetermined（材料不足无法判断）"
+    )
+    counter_claim: str = Field(description="一句简洁明确的盲审结论与反证/检索依据说明")
+    evidence: list[EvidenceItem] = Field(
+        default_factory=list,
+        description="verdict='refuted' 时必填：能够推翻假设的真实源码/配置/工具反证列表",
+    )
+    searched: list[str] = Field(
+        default_factory=list,
+        description="verdict='not_found' 时必填：本轮独立调用 corvus-mcp 返回的真实 tool_call_id 列表",
+    )
     refutes_summary_facts: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
