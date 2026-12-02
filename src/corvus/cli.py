@@ -21,6 +21,7 @@ import shutil
 import stat
 import sys
 import threading
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,12 +30,12 @@ from typing import Any, Optional
 import typer
 from rich.console import Console
 from rich.markup import escape
-from rich.progress import BarColumn, Progress, TextColumn
-from rich.table import Table
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.table import Column, Table
 
 from . import __version__
 from .agents import AgentRequest, MockAgentAdapter, make_adapter
-from .agents.base import effective_cli_model
+from .agents.base import compact_single_line, effective_cli_model, format_tool_call_brief
 from .config import (ArtifactConfig, CorvusConfig, apply_jdk_choice, default_config, detect_jdk_version,
                      discover_local_jdks, load_config, normalize_jdk_home, resolve_jdk, save_config)
 from .models import AuditRun, Convention, Project, RunStatus, UnitStatus
@@ -552,6 +553,48 @@ def targets_add(
 
 # ---------------------------------------------------------------- recon / conventions
 
+class _ReconRollingState:
+    """Thread-safe single-line rolling status aggregator for `corvus recon`."""
+
+    def __init__(self, initial_phase: str):
+        self._lock = threading.Lock()
+        self._phase = compact_single_line(initial_phase, 96)
+        self._detail = ""
+        self._calls = 0
+
+    def set_phase(self, phase: str) -> str:
+        with self._lock:
+            self._phase = compact_single_line(phase, 96)
+            self._detail = ""
+            return self._render_unlocked()
+
+    def set_detail(self, text: str) -> str:
+        snippet = compact_single_line(text, 160)
+        with self._lock:
+            if snippet:
+                self._detail = snippet
+            return self._render_unlocked()
+
+    def record_tool_calls(self, count_delta: int, latest_brief: str) -> str:
+        snippet = compact_single_line(latest_brief, 160)
+        with self._lock:
+            self._calls += count_delta
+            if snippet:
+                self._detail = snippet
+            return self._render_unlocked()
+
+    def render(self) -> str:
+        with self._lock:
+            return self._render_unlocked()
+
+    def _render_unlocked(self) -> str:
+        parts = [self._phase]
+        if self._calls > 0:
+            parts.append(f"calls={self._calls}")
+        parts.append(self._detail or "等待模型响应…")
+        return compact_single_line(" · ".join(parts), 240)
+
+
 @app.command()
 def recon(
     adapter: str = typer.Option("mock", help="mock | claude | codex"),
@@ -562,8 +605,64 @@ def recon(
     """Run the 3-stage Recon agent: tech stack & discovery rules -> re-index -> coverage audit."""
     with _open(workspace) as ws:
         sched = _scheduler(ws, adapter, "mock", model=model, challenge=False)
-        out = sched.run_recon(audit_coverage=not no_audit)
-        console.print(f"[green]✓[/green] recon: {len(out.conventions)} convention candidate(s); "
+        baseline_row = ws.store.conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM tool_calls").fetchone()
+        last_rowid = int(baseline_row[0]) if baseline_row else 0
+        state = _ReconRollingState(f"Phase 1/3 · Recon 启动 ({adapter})")
+        live_console = Console() if sys.stdout.isatty() else console
+        stop = threading.Event()
+        started_at = time.monotonic()
+
+        with Progress(
+            SpinnerColumn(),
+            TimeElapsedColumn(),
+            TextColumn("{task.description}", markup=False, table_column=Column(no_wrap=True, overflow="ellipsis", ratio=1)),
+            console=live_console,
+            transient=True,
+            refresh_per_second=10,
+        ) as progress:
+            bar = progress.add_task(state.render(), total=None)
+
+            def _on_progress(msg: str) -> None:
+                progress.update(bar, description=state.set_phase(msg))
+
+            def _on_stream(snippet: str) -> None:
+                progress.update(bar, description=state.set_detail(snippet))
+
+            def _watch_tool_calls() -> None:
+                nonlocal last_rowid
+                with BlackboardStore(ws.run_dir / "run.db") as watcher:
+                    while not stop.is_set():
+                        try:
+                            rows = watcher.conn.execute(
+                                "SELECT rowid, op, args_norm, duration_ms FROM tool_calls "
+                                "WHERE rowid > ? ORDER BY rowid",
+                                (last_rowid,),
+                            ).fetchall()
+                            if rows:
+                                last_rowid = int(rows[-1]["rowid"])
+                                latest = rows[-1]
+                                brief = format_tool_call_brief(latest["op"], latest["args_norm"])
+                                if latest["duration_ms"] is not None:
+                                    brief = f"{brief} ({latest['duration_ms']}ms)"
+                                progress.update(bar, description=state.record_tool_calls(len(rows), brief))
+                        except Exception:
+                            pass
+                        stop.wait(0.2)
+
+            watcher_thread = threading.Thread(target=_watch_tool_calls, daemon=True)
+            watcher_thread.start()
+            try:
+                out = sched.run_recon(
+                    audit_coverage=not no_audit,
+                    on_progress=_on_progress,
+                    on_stream=_on_stream,
+                )
+            finally:
+                stop.set()
+                watcher_thread.join(timeout=1.0)
+
+        elapsed_s = time.monotonic() - started_at
+        console.print(f"[green]✓[/green] recon ({elapsed_s:.1f}s): {len(out.conventions)} convention candidate(s); "
                       f"run status {ws.store.get_run(ws.run_id).status}")
         summary = sched.last_recon_summary
         if summary is not None:

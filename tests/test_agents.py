@@ -336,3 +336,86 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 900, "ca
     assert log["stdin"] == "SYS\n\nUSR" and log["argv"][:2] == ["exec", "--sandbox"]
     assert log["env"]["CORVUS_ATTEMPT_TOKEN"] == "tok-9"
     assert isinstance(make_adapter("codex", binary="x"), CodexCliAdapter)
+
+
+def test_cli_adapters_stream_single_line_status_updates(tmp_path):
+    from corvus.agents.base import compact_single_line, format_tool_call_brief
+    from corvus.cli import _ReconRollingState
+
+    run_dir = tmp_path / "run_stream"
+    run_dir.mkdir()
+
+    # 1. Claude streaming NDJSON emits tool_use / assistant text / result status updates
+    claude_events: list[str] = []
+    r_claude = AgentRequest(
+        role="rank", system="SYS", user="USR", model="claude-sonnet-4-6",
+        run_dir=run_dir, attempt_token="tok-s1", timeout_s=30,
+        on_status=claude_events.append,
+    )
+    cmd_claude = ClaudeCliAdapter().build_command(r_claude)
+    assert cmd_claude[cmd_claude.index("--output-format") + 1] == "stream-json"
+    assert "--verbose" in cmd_claude
+
+    stream_lines = [
+        {"type": "system", "subtype": "init", "model": "claude-sonnet-4-6"},
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "mcp__corvus__fs.read_lines",
+             "input": {"path": "src/main/java/com/acme/DbUtil.java", "start_line": 1, "end_line": 40}},
+        ]}},
+        {"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "Inspecting custom JDBC wrapper\nin DbUtil.java"},
+        ]}},
+        {"type": "result", "subtype": "success", "is_error": False, "num_turns": 2, "total_cost_usd": 0.02,
+         "result": json.dumps({"score": 3, "reason": "high risk"}),
+         "usage": {"input_tokens": 200, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 0,
+                   "output_tokens": 60}},
+    ]
+    claude_script = "import json, sys\n_ = sys.stdin.read()\n" + "\n".join(
+        f"print({json.dumps(json.dumps(ev))}, flush=True)" for ev in stream_lines
+    ) + "\n"
+    claude_bin = fake_cli(tmp_path, "claude_stream", claude_script)
+    resp_c = ClaudeCliAdapter(binary=str(claude_bin)).run(r_claude)
+    assert resp_c.parsed.score == 3
+    assert (resp_c.tokens_in, resp_c.tokens_out, resp_c.cost) == (250, 60, 0.02)
+    assert any("fs.read_lines(src/main/java/com/acme/DbUtil.java:1-40)" in e for e in claude_events)
+    assert any("Inspecting custom JDBC wrapper in DbUtil.java" in e for e in claude_events)
+    assert all("\n" not in e for e in claude_events)
+
+    # 2. Codex JSONL streaming emits live tool / reasoning / completion snippets
+    codex_events: list[str] = []
+    r_codex = AgentRequest(
+        role="challenge", system="SYS", user="USR", model="gpt-5-codex",
+        run_dir=run_dir, attempt_token="tok-s2", timeout_s=30,
+        on_status=codex_events.append,
+    )
+    payload = json.dumps(not_found_challenge(["tc_1"]), ensure_ascii=False)
+    codex_stream = [
+        {"type": "thread.started"},
+        {"type": "item.started", "item": {"type": "mcp_tool_call", "tool": "fs.grep", "arguments": {"pattern": "jdbc:"}}},
+        {"type": "item.completed", "item": {"type": "reasoning", "text": "Checking\nDbUtil callers"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 400, "output_tokens": 50}},
+    ]
+    codex_script = (
+        "import json, sys\n_ = sys.stdin.read()\n"
+        "out = sys.argv[sys.argv.index('-o') + 1]\n"
+        f"open(out, 'w').write({payload!r})\n"
+        + "\n".join(f"print({json.dumps(json.dumps(ev))}, flush=True)" for ev in codex_stream)
+        + "\n"
+    )
+    codex_bin = fake_cli(tmp_path, "codex_stream", codex_script)
+    resp_x = CodexCliAdapter(binary=str(codex_bin)).run(r_codex)
+    assert resp_x.parsed.verdict == "not_found" and (resp_x.tokens_in, resp_x.tokens_out) == (400, 50)
+    assert any("fs.grep(jdbc:)" in e for e in codex_events)
+    assert any("Checking DbUtil callers" in e for e in codex_events)
+    assert all("\n" not in e for e in codex_events)
+
+    # 3. Single-line rolling display helper never emits newlines and tracks phase + tool call count
+    state = _ReconRollingState("Phase 1/3 · Recon")
+    assert "等待模型响应" in state.render()
+    line1 = state.record_tool_calls(2, format_tool_call_brief("fs.read_lines", '{"path":"pom.xml","start_line":1,"end_line":50}'))
+    assert "calls=2" in line1 and "fs.read_lines(pom.xml:1-50)" in line1 and "\n" not in line1
+    line2 = state.set_detail("line one\nline two\tline three")
+    assert "line one line two line three" in line2 and "\n" not in line2
+    line3 = state.set_phase("Phase 2/3 · 重索引")
+    assert line3.startswith("Phase 2/3 · 重索引") and "line one" not in line3
+    assert compact_single_line("a\n\nb", 10) == "a b"

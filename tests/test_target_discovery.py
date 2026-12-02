@@ -732,11 +732,42 @@ targets:
     ])
     assert res_bad.exit_code != 0
 
-    # `corvus recon --no-audit --adapter mock` runs cleanly and prints discovery summary
+    # `corvus recon --no-audit --adapter mock` runs cleanly and prints discovery summary + elapsed time
     res_recon = runner.invoke(app, ["recon", "--adapter", "mock", "--no-audit", "-w", str(ws)])
     assert res_recon.exit_code == 0, res_recon.output
     assert "discovery:" in res_recon.output
     assert "phase3_audit=no" in res_recon.output
+    assert "recon (" in res_recon.output
+
+    # Verify run_recon invokes on_progress across phases and forwards on_stream to AgentRequest
+    cb_run_dir, _, cb_store, cb_skills = _setup_run(
+        tmp_path / "cb_check",
+        {"src/main/java/com/acme/Mini.java": "package com.acme;\npublic class Mini { public void ping() {} }\n"},
+        ["cmd-injection"],
+    )
+    try:
+        seen_progress: list[str] = []
+        seen_stream: list[str] = []
+        mock = MockAgentAdapter()
+
+        def _recon_cb(req):
+            if req.on_status is not None:
+                req.on_status("streaming sample line")
+            return {"conventions": [], "discovery_rules": {}, "evidence": []}
+
+        mock.add("recon", _recon_cb)
+        cfg = CorvusConfig()
+        broker = ToolBroker(
+            RunContext(cb_store, "run_001", cb_run_dir / "src", cb_run_dir),
+            adapters=default_adapters(cfg, store=cb_store),
+        )
+        sched = BlackboardScheduler(cb_store, cb_run_dir, cfg, cb_skills, {"default": mock}, broker, run_id="run_001")
+        sched.run_recon(audit_coverage=False, on_progress=seen_progress.append, on_stream=seen_stream.append)
+        assert any("Phase 1/3" in m for m in seen_progress)
+        assert any("Phase 2/3" in m for m in seen_progress)
+        assert seen_stream == ["streaming sample line"]
+    finally:
+        cb_store.close()
 
 
 def test_extra_rules_base_class_and_controls_do_not_leak_globals(tmp_path: Path) -> None:

@@ -727,8 +727,18 @@ class BlackboardScheduler:
         anomalies_report: str,
         merged_rules: DiscoveryRules,
         rejected_rules: list[str],
+        *,
+        on_progress: Callable[[str], None] | None = None,
+        on_stream: Callable[[str], None] | None = None,
     ) -> tuple[DiscoveryRules, Path | None, bool, list[str], list[str]]:
         """Phase 3: run `recon_audit` agent on coverage anomalies and incrementally update targets/units."""
+        def _emit(msg: str) -> None:
+            if on_progress is not None:
+                try:
+                    on_progress(msg)
+                except Exception:
+                    pass
+
         task_id = f"T-recon-audit-{self.run_id}"
         dedup_key = f"recon_audit:{self.run_id}"
         self.store.enqueue_task(TaskRecord(
@@ -751,6 +761,7 @@ class BlackboardScheduler:
         added_targets: list[str] = []
         rejected_targets: list[str] = []
         try:
+            _emit(f"Phase 3/3 · 覆盖率对账与盲区补漏 ({self._adapter_for(role).name})")
             prompt = build_recon_audit_prompt(
                 list(self.skills.values()),
                 anomalies_report,
@@ -771,6 +782,7 @@ class BlackboardScheduler:
                     "skill_ids": list(self.skills),
                     "coverage_report": anomalies_report,
                 },
+                on_status=on_stream,
             )
             resp = self._adapter_for(role).run(req)
             audit_parsed = ReconAuditOutput.model_validate(resp.parsed.model_dump(mode="json"))
@@ -805,6 +817,7 @@ class BlackboardScheduler:
                     or clean_extra.extra_controls
                 )
                 if audit_needs_reindex and self.src_root.is_dir():
+                    _emit(f"Phase 3/3 · 应用 {clean_extra.total_rules()} 条补充规则重索引...")
                     build_index(self.store, self.run_id, self.src_root, extra_rules=merged_rules)
                     reindexed = True
 
@@ -812,6 +825,7 @@ class BlackboardScheduler:
                     audit_parsed.extra_targets, source="recon_audit",
                 )
                 if audit_needs_reindex or clean_extra.fallback_keywords or added_targets:
+                    _emit("Phase 3/3 · 增量预筛补充审计单元...")
                     generate_and_prefilter_units(
                         self.store,
                         self.run_id,
@@ -854,8 +868,21 @@ class BlackboardScheduler:
             self.broker.revoke_attempt_token(token)
         return merged_rules, rules_path, reindexed, added_targets, rejected_targets
 
-    def run_recon(self, *, audit_coverage: bool = True) -> ReconOutput:
+    def run_recon(
+        self,
+        *,
+        audit_coverage: bool = True,
+        on_progress: Callable[[str], None] | None = None,
+        on_stream: Callable[[str], None] | None = None,
+    ) -> ReconOutput:
         """Execute 3-stage Recon closed loop: Phase 1 rules/conventions -> Phase 2 re-index -> Phase 3 coverage audit."""
+        def _emit(msg: str) -> None:
+            if on_progress is not None:
+                try:
+                    on_progress(msg)
+                except Exception:
+                    pass
+
         targets_before = len(self.store.list_targets())
         units_before_list = self.store.list_units()
         units_before = len(units_before_list)
@@ -884,6 +911,7 @@ class BlackboardScheduler:
         phase1_added_targets: list[str] = []
         phase1_rejected_targets: list[str] = []
         try:
+            _emit(f"Phase 1/3 · Recon 侦察框架与发现规则 ({self._adapter_for(role).name})")
             overview, deps, tree = self._build_recon_context()
             prompt = build_recon_prompt(list(self.skills.values()), overview, deps, tree)
             req = AgentRequest(
@@ -896,6 +924,7 @@ class BlackboardScheduler:
                 attempt_token=token,
                 attempt_no=logical_no,
                 context={"run_id": self.run_id, "task_id": task.id, "skill_ids": list(self.skills)},
+                on_status=on_stream,
             )
             resp = self._adapter_for(role).run(req)
             parsed = ReconOutput.model_validate(resp.parsed.model_dump(mode="json"))
@@ -999,6 +1028,7 @@ class BlackboardScheduler:
             self.broker.revoke_attempt_token(token)
 
         # ---- Phase 2: Deterministic guardrail validation + full re-index + incremental prefilter
+        _emit(f"Phase 2/3 · 校验 {parsed.discovery_rules.total_rules()} 条发现规则...")
         existing_rules = load_discovery_rules(self.run_dir)
         clean_rules, rejected_reasons = validate_discovery_rules(
             parsed.discovery_rules, self.store, self.skills, src_root=self.src_root,
@@ -1016,10 +1046,12 @@ class BlackboardScheduler:
         )
         reindexed = False
         if needs_reindex and self.src_root.is_dir():
+            _emit(f"Phase 2/3 · 应用 {clean_rules.total_rules()} 条规则重索引全库...")
             build_index(self.store, self.run_id, self.src_root, extra_rules=merged_rules)
             reindexed = True
 
         if reindexed or clean_rules.fallback_keywords or phase1_added_targets:
+            _emit("Phase 2/3 · 增量预筛生成审计单元...")
             generate_and_prefilter_units(
                 self.store,
                 self.run_id,
@@ -1034,6 +1066,7 @@ class BlackboardScheduler:
         all_added_targets = list(phase1_added_targets)
         all_rejected_targets = list(phase1_rejected_targets)
         if audit_coverage:
+            _emit("Phase 3/3 · 计算索引覆盖率异常报告...")
             anomalies = analyze_coverage_anomalies(
                 self.store, self.skills, rejected_rules=rejected_reasons,
             )
@@ -1045,7 +1078,11 @@ class BlackboardScheduler:
             if anomalies.has_anomalies and not skip_unscripted_mock:
                 audit_executed = True
                 merged_rules, p3_rules_path, p3_reindexed, p3_added, p3_rejected = self._run_recon_audit_phase(
-                    anomalies.report_text, merged_rules, rejected_reasons,
+                    anomalies.report_text,
+                    merged_rules,
+                    rejected_reasons,
+                    on_progress=on_progress,
+                    on_stream=on_stream,
                 )
                 if p3_rules_path is not None:
                     rules_path = p3_rules_path
