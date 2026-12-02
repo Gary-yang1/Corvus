@@ -30,6 +30,10 @@ prefilter:
     - "javax.xml.bind.Unmarshaller#unmarshal"
     - "jakarta.xml.bind.Unmarshaller#unmarshal"
     - "org.xml.sax.XMLReader#parse"
+  fallback_patterns:
+    - '\b(?:SAXBuilder|SAXReader|XMLReaderFactory|StAXSource|SAXSource)\b'
+    - '\b(?:DocumentBuilderFactory|SAXParserFactory|XMLInputFactory|TransformerFactory|SchemaFactory)\s*\.\s*new(?:Instance|Factory)\s*\('
+    - '\b(?:XmlSlurper|XmlParser|Digester)\b'
   exclude_when: all_sink_args_compile_time_constants
   slice_depth: 12
 

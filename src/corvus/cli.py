@@ -48,8 +48,10 @@ DEFAULT_WORKSPACE = Path(".corvus")
 app = typer.Typer(help="corvus — evidence-checked multi-agent Java security audit", no_args_is_help=True,
                   add_completion=False)
 skills_app = typer.Typer(help="Audit skills (skills/*/SKILL.md)", no_args_is_help=True)
+targets_app = typer.Typer(help="Indexed and custom audit targets (entry / sink / config)", no_args_is_help=True)
 tools_app = typer.Typer(help="External tool health", no_args_is_help=True)
 app.add_typer(skills_app, name="skills")
+app.add_typer(targets_app, name="targets")
 app.add_typer(tools_app, name="tools")
 
 console = Console(width=140)
@@ -198,10 +200,13 @@ def init(
     base: Optional[str] = typer.Option(None, help="Baseline run dir (or 'latest') for incremental audit"),
     workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Workspace dir (default ./.corvus)"),
     custom_dir: Optional[Path] = typer.Option(None, help="Custom SKILL.md directory"),
+    config_file: Optional[Path] = typer.Option(None, "--config", "-c", exists=True, dir_okay=False,
+                                               help="Optional corvus.yaml template (e.g. for targets.include)"),
 ):
     """Freeze snapshot (from a repo or a standalone .jar/.war), load skills, build index, prefilter, write corvus.yaml."""
     from .artifacts import (ARCHIVE_SUFFIXES, _class_path, _class_roots, freeze_archive_snapshot,
                             frozen_artifact_path, register_artifact)
+    from .discovery import apply_user_targets
     from .indexer.query import build_index
     from .prefilter import generate_and_prefilter_units
     from .snapshot import freeze_skills_snapshot, freeze_source_snapshot
@@ -239,6 +244,11 @@ def init(
                          base_run=str(base_dir) if base_dir else None, jdk=jdk)
     if custom_dir:
         cfg.skills.custom_dir = str(custom_dir)
+    seed_cfg_path = config_file or (target_path / "corvus.yaml" if not is_archive and (target_path / "corvus.yaml").is_file() else None)
+    if seed_cfg_path is not None:
+        seed_cfg = load_config(seed_cfg_path)
+        if seed_cfg.targets.include:
+            cfg.targets.include = list(seed_cfg.targets.include)
 
     decompiler_cfg = dict(cfg.tools.get("decompiler", {}))
     if decompiler is not None:
@@ -363,7 +373,11 @@ def init(
                     decompile_note = prep.detail
 
             summary = build_index(store, run_id, run_dir / "src")
-            units = generate_and_prefilter_units(store, run_id, frozen, closure_depth=cfg.prefilter.closure_depth)
+            if cfg.targets.include:
+                apply_user_targets(store, cfg.targets.include, {s.id: s for s in frozen})
+            units = generate_and_prefilter_units(
+                store, run_id, frozen, closure_depth=cfg.prefilter.closure_depth, src_root=run_dir / "src",
+            )
             inherited = None
             if base_dir:
                 from .incremental import apply_incremental_inheritance
@@ -452,20 +466,129 @@ def _label(symbol: str) -> str:
     return symbol_label(str(symbol))
 
 
+# ---------------------------------------------------------------- targets
+
+@targets_app.command("list")
+def targets_list(
+    kind: Optional[str] = typer.Option(None, "--kind", help="Filter by kind: entry | sink | config"),
+    source: Optional[str] = typer.Option(None, "--source", help="Filter by source: index | recon_rule | recon_audit | recon | fallback | user | prefilter"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """List indexed and discovered targets (entries, sinks, controls)."""
+    from .indexer.query import _details
+
+    if kind is not None and kind not in ("entry", "sink", "config"):
+        _fail(f"invalid --kind {kind!r} (expected entry, sink, or config)")
+    with _open(workspace) as ws:
+        rows = ws.store.list_targets(target_kind=kind)
+        if source is not None:
+            rows = [t for t in rows if t.source == source]
+        details = _details(ws.store, rows)
+        table = Table("kind", "source", "skill", "category", "symbol", "pattern / reason", title=f"{ws.run_id} targets ({len(rows)})")
+        table.columns[4].overflow = "fold"
+        table.columns[5].overflow = "fold"
+        for t in rows:
+            det = details.get(t.id, {})
+            skill_label = str(det.get("skill_id") or "-")
+            table.add_row(str(t.target_kind), t.source, skill_label, t.protocol_or_category, t.symbol_id, t.path_or_pattern[:80])
+        console.print(table)
+
+
+@targets_app.command("add")
+def targets_add(
+    symbol: str = typer.Argument(..., help="Indexed Java symbol (e.g. com.acme.Foo#bar or java:com.acme.Foo#bar)"),
+    kind: str = typer.Option("sink", "--kind", help="Target kind: sink | entry | config"),
+    skill: Optional[str] = typer.Option(None, "--skill", help="Bind target to a specific enabled skill_id"),
+    reason: str = typer.Option("", "--reason", help="Reason / note for manual inclusion"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Manually add an entry/sink/config target, persist it to corvus.yaml, and incrementally prefilter."""
+    from .discovery import apply_user_targets, resolve_target_symbols
+    from .prefilter import generate_and_prefilter_units
+
+    norm_kind = kind.strip().lower()
+    if norm_kind not in ("entry", "sink", "config"):
+        _fail(f"invalid --kind {kind!r} (expected entry, sink, or config)")
+    with _open(workspace) as ws:
+        enabled_skills = ws.skills()
+        if skill is not None and skill not in enabled_skills:
+            _fail(f"unknown or disabled skill {skill!r} (enabled: {', '.join(enabled_skills)})")
+        matches = resolve_target_symbols(ws.store, symbol)
+        if not matches:
+            _fail(f"symbol not found in snapshot index: {symbol}")
+
+        entry_spec: dict[str, Any] = {"symbol": matches[0].id if len(matches) == 1 else symbol, "kind": norm_kind}
+        if skill:
+            entry_spec["skill"] = skill
+        if reason:
+            entry_spec["reason"] = reason
+
+        added_targets = apply_user_targets(ws.store, [entry_spec], enabled_skills)
+        if not added_targets:
+            _fail(f"no targets were added for symbol: {symbol}")
+
+        if entry_spec not in ws.config.targets.include:
+            ws.config.targets.include.append(entry_spec)
+            save_config(ws.config, ws.run_dir / "corvus.yaml")
+
+        before_ids = {u.id for u in ws.store.list_units()}
+        generate_and_prefilter_units(
+            ws.store,
+            ws.run_id,
+            list(enabled_skills.values()),
+            closure_depth=ws.config.prefilter.closure_depth,
+            src_root=ws.src,
+        )
+        after_units = ws.store.list_units()
+        new_units = [u for u in after_units if u.id not in before_ids]
+        console.print(
+            f"[green]✓[/green] added {len(added_targets)} user target(s) "
+            f"({', '.join(t.symbol_id for t in added_targets[:5])}); "
+            f"{len(new_units)} new unit(s) generated"
+        )
+        for u in new_units[:10]:
+            console.print(f"  + {u.id} · {u.skill_id} · {u.status} · {u.prefilter.get('verdict', '')}")
+
+
 # ---------------------------------------------------------------- recon / conventions
 
 @app.command()
 def recon(
     adapter: str = typer.Option("mock", help="mock | claude | codex"),
     model: Optional[str] = typer.Option(None, "--model", help="Override model for --adapter (empty = CLI default)"),
+    no_audit: bool = typer.Option(False, "--no-audit", help="Skip Phase 3 coverage anomaly audit"),
     workspace: Optional[Path] = WorkspaceOpt,
 ):
-    """Run the Recon agent: convention candidates + references to mount."""
+    """Run the 3-stage Recon agent: tech stack & discovery rules -> re-index -> coverage audit."""
     with _open(workspace) as ws:
         sched = _scheduler(ws, adapter, "mock", model=model, challenge=False)
-        out = sched.run_recon()
+        out = sched.run_recon(audit_coverage=not no_audit)
         console.print(f"[green]✓[/green] recon: {len(out.conventions)} convention candidate(s); "
                       f"run status {ws.store.get_run(ws.run_id).status}")
+        summary = sched.last_recon_summary
+        if summary is not None:
+            applied_total = sum(summary.rules_applied.values())
+            console.print(
+                f"  discovery: {applied_total} rule(s) applied "
+                f"(entry_ann={summary.rules_applied.get('entry_annotations', 0)}, "
+                f"entry_base={summary.rules_applied.get('entry_base_classes', 0)}, "
+                f"sinks={summary.rules_applied.get('extra_sinks', 0)}, "
+                f"controls={summary.rules_applied.get('extra_controls', 0)}, "
+                f"keywords={summary.rules_applied.get('fallback_keywords', 0)}) · "
+                f"reindexed={'yes' if summary.reindexed else 'no'} · "
+                f"phase3_audit={'yes' if summary.audit_executed else 'no'}"
+            )
+            console.print(
+                f"  impact: targets {summary.targets_before} → {summary.targets_after} · "
+                f"units {summary.units_before} → {summary.units_after} "
+                f"(retained {summary.retained_before} → {summary.retained_after})"
+            )
+            if summary.rules_path:
+                console.print(f"  rules saved: {summary.rules_path}", soft_wrap=True)
+            if summary.added_extra_targets:
+                console.print(f"  extra targets added: {len(summary.added_extra_targets)}")
+            if summary.rejected_rules:
+                console.print(f"  [yellow]guardrail rejected {len(summary.rejected_rules)} rule(s)[/yellow]")
         _print_conventions(ws)
 
 

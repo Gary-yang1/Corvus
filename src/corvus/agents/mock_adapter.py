@@ -19,7 +19,9 @@ ScriptItem = dict | str | Callable[[AgentRequest], "dict | str"]
 def _default_output(request: AgentRequest) -> dict:
     role, ctx = request.role, request.context
     if role == "recon":
-        return {"conventions": [], "active_references": {}, "extra_targets": [], "evidence": []}
+        return {"conventions": [], "active_references": {}, "extra_targets": [], "discovery_rules": {}, "evidence": []}
+    if role == "recon_audit":
+        return {"extra_targets": [], "extra_rules": {}, "coverage_notes": [], "evidence": []}
     if role == "rank":
         return {"score": 1, "reason": "mock: default suspicion"}
     if role == "summarize":

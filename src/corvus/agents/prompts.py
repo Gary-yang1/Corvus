@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import secrets
 from dataclasses import dataclass
+from typing import Any
 
 from ..models import AuditUnit, Convention, EvidenceRecord, HypothesisRecord, MethodSummary, SharedFact, SkillSpec, \
     TargetSymbol
@@ -33,7 +34,17 @@ TOOL_RULE = (
 )
 
 ROLE_INTRO = {
-    "recon": "你是 corvus 的 Recon Agent：识别项目技术栈、提出项目约定候选（附证据），并为每个审计技能勾选需要挂载的 references 文档。",
+    "recon": (
+        "你是 corvus 的 Recon Agent（Phase 1 技术栈与规则发现）：结合依赖清单、目录树、配置文件与 corvus-mcp 抽样关键类，"
+        "识别项目使用的框架、非标入口注解/基类、自定义 Sink 封装与安全控制类，输出结构化的 `discovery_rules`、"
+        "项目约定候选（附证据）以及各审计技能需挂载的 references 文档。"
+        "你产出的 `discovery_rules` 会立即交由静态引擎全库扫描，因此只需抽样少量代表文件定准注解/基类/FQCN+方法名，无需手动遍历所有调用点。"
+    ),
+    "recon_audit": (
+        "你是 corvus 的 Recon Audit Agent（Phase 3 覆盖率对账与补漏）：根据静态引擎生成的《索引覆盖率异常报告》，"
+        "使用 corvus-mcp 定向抽查 0 命中技能、疑似遗漏入口文件与高频未解析调用边，补充精确且真实存在于快照中的 "
+        "`extra_targets`（含 `skill_id`）或修正后的 `extra_rules`，严禁编造不存在的符号。"
+    ),
     "summarize": "你是 corvus 的 Summarize Agent：对一个热点方法自底向上生成结构化方法摘要（控制事实 + 污点传递），供全批次复用。",
     "analyze": "你是 corvus 的 Analyze Agent：针对一个审计单元逐项回答必答步骤，每个回答都要引用可校验证据；有风险才提出假设。",
     "challenge": "你是 corvus 的 Challenge Agent（独立盲审）：你只看到一条假设和它的已校验证据，任务是主动寻找能推翻该假设的反证。"
@@ -96,8 +107,22 @@ def build_recon_prompt(skills: list[SkillSpec], index_overview: str, deps: str |
             f"## 可挂载的 references（只给出目录，按需勾选到 active_references.{s.id}）\n{refs}",
         ))
     deps_text = deps if isinstance(deps, str) else "\n".join(deps)
+    enabled_ids = ", ".join(s.id for s in skills)
+    discovery_guide = (
+        "## Phase 1 项目规则发现要求（`discovery_rules`）\n"
+        "- 请通过 `fs.read_lines` / `fs.grep` / `q.symbol` 抽样少量代表文件，识别内置规则未覆盖的：\n"
+        "  1. `frameworks`：识别出的框架/组件清单（如 `spring-boot`、`jfinal`、`solon`、`qlexpress`、`aviator`）；\n"
+        "  2. `entry_annotations` / `entry_base_classes`：自定义路由注解（如 `@OpenApi`、`@Action`）或入口基类；\n"
+        "  3. `extra_sinks`：项目自研或小众库危险封装（需精确到类 FQCN + 方法名，且 `skill_id` 必须属于当前启用技能："
+        f"`{enabled_ids}`）；\n"
+        "  4. `extra_controls`：项目自定义鉴权/拦截器/安全基类；\n"
+        "  5. `fallback_keywords`（可选）：按 `skill_id` 补充高信噪比正则关键词。\n"
+        "- **重要**：`discovery_rules` 会立即由静态索引引擎全库重索引并穷举所有调用点，因此无需手工枚举每个调用点；"
+        "禁止输出 `java.lang.String`/`java.util.*`/通配符或 `get`/`toString` 等高噪音泛型方法。"
+    )
     user = _join(
         *blocks,
+        discovery_guide,
         "## 项目材料",
         wrap_untrusted_code("内置索引概览", index_overview),
         wrap_untrusted_code("构建依赖清单", deps_text),
@@ -105,6 +130,37 @@ def build_recon_prompt(skills: list[SkillSpec], index_overview: str, deps: str |
         output_contract("recon"),
     )
     return Prompt(_system("recon"), user)
+
+
+def build_recon_audit_prompt(
+    skills: list[SkillSpec],
+    coverage_report: str,
+    applied_rules: Any = None,
+) -> Prompt:
+    """Phase 3 coverage anomaly audit prompt: inspect blind spots and emit targeted `extra_targets`/`extra_rules`."""
+    enabled_lines = "\n".join(f"- `{s.id}`（{s.unit_mode}）：{s.title}" for s in skills)
+    if applied_rules is None:
+        rules_text = "{}"
+    elif hasattr(applied_rules, "model_dump"):
+        rules_text = json.dumps(applied_rules.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    else:
+        rules_text = json.dumps(applied_rules, ensure_ascii=False, indent=2)
+    user = _join(
+        f"# Phase 3 索引覆盖率对账与补漏\n## 当前已启用技能\n{enabled_lines}",
+        "## 核查任务\n"
+        "1. 阅读下方《索引覆盖率异常报告》，优先使用 `fs.read_lines` / `q.symbol` / `q.callees` 抽查：\n"
+        "   - 依赖存在但 0 命中的技能对应的业务类；\n"
+        "   - 疑似入口类文件（0 识别入口）；\n"
+        "   - 高频未解析调用边中可能隐藏的自定义 Sink 或框架封装。\n"
+        "2. 确认存在遗漏时：\n"
+        "   - 若为单个或少量具体方法，将其精确符号写入 `extra_targets`（填写 `symbol`、`kind`、`skill_id`、`reason`）；\n"
+        "   - 若为通用框架模式或被 Phase 1 护栏拒绝的可修正规则，写入 `extra_rules`。\n"
+        "3. `extra_targets[].symbol` 必须是快照中真实存在的方法/类符号，严禁编造。",
+        wrap_untrusted_code("Phase 2 已应用的 discovery_rules", rules_text),
+        wrap_untrusted_code("确定性索引覆盖率异常报告", coverage_report),
+        output_contract("recon_audit"),
+    )
+    return Prompt(_system("recon_audit"), user)
 
 
 def build_summarize_prompt(skill: SkillSpec, active_refs: list[str], symbol_code: str,

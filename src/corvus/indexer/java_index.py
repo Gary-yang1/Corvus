@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 from textwrap import dedent
-from typing import Iterator
+from typing import Any, Iterator
 
 import tree_sitter_java
 from tree_sitter import Language, Node, Parser
@@ -75,6 +75,15 @@ _FRAMEWORK_TYPES = {
     "java.io.ObjectInputFilter",
     "javax.net.ssl.X509TrustManager",
     "javax.net.ssl.HostnameVerifier",
+    "javax.websocket.OnMessage",
+    "jakarta.websocket.OnMessage",
+    "io.netty.channel.ChannelInboundHandler",
+    "io.netty.channel.ChannelInboundHandlerAdapter",
+    "io.netty.channel.SimpleChannelInboundHandler",
+    "org.springframework.graphql.data.method.annotation.QueryMapping",
+    "org.springframework.graphql.data.method.annotation.MutationMapping",
+    "org.springframework.graphql.data.method.annotation.SubscriptionMapping",
+    "com.opensymphony.xwork2.ActionSupport",
     *{f"org.apache.ibatis.annotations.{name}{suffix}" for name in (
         "Select", "Insert", "Update", "Delete",
     ) for suffix in ("", "Provider")},
@@ -357,6 +366,35 @@ _LITERAL_TYPES = {
 }
 _CONST_TYPES = (_PRIMITIVES - {"void"}) | {_STRING}
 
+_OBJECT_METHODS = frozenset({
+    "toString", "equals", "hashCode", "getClass", "notify", "notifyAll", "wait", "clone", "finalize",
+})
+
+# High-signal sink methods matched even when chained/decompiled receiver type is unknown (`owner == ""`).
+_STRONG_WEAK_SINK_METHODS: dict[str, tuple[str, str]] = {
+    "readObject": ("java.io.ObjectInputStream", "deserialization"),
+    "readUnshared": ("java.io.ObjectInputStream", "deserialization"),
+    "parseExpression": ("org.springframework.expression.ExpressionParser", "script_eval"),
+    "createNativeQuery": ("javax.persistence.EntityManager", "sql_injection"),
+    "executeQuery": ("java.sql.Statement", "sql_injection"),
+    "executeUpdate": ("java.sql.Statement", "sql_injection"),
+    "setJdbcUrl": ("com.zaxxer.hikari.HikariConfig", "jdbc_url"),
+    "fromXML": ("com.thoughtworks.xstream.XStream", "deserialization"),
+    "readClassAndObject": ("com.esotericsoftware.kryo.Kryo", "deserialization"),
+    "transferTo": ("org.springframework.web.multipart.MultipartFile", "file_upload"),
+    "getNextEntry": ("java.util.zip.ZipInputStream", "zip_slip"),
+    "sendRedirect": ("javax.servlet.http.HttpServletResponse", "redirect_header"),
+    "parseText": ("org.dom4j.DocumentHelper", "xxe"),
+    "buildConstraintViolationWithTemplate": ("javax.validation.ConstraintValidatorContext", "script_eval"),
+    "doLookup": ("javax.naming.InitialContext", "jndi"),
+}
+
+# Moderately generic sink methods matched when `owner == ""` ONLY if the file imports a matching sink owner/package.
+_IMPORT_GATED_WEAK_SINK_METHODS: frozenset[str] = frozenset({
+    "getConnection", "parseObject", "eval", "exec", "lookup",
+    "search", "openConnection", "openStream", "setUrl", "apply",
+})
+
 
 def _text(node: Node | None) -> str:
     return node.text.decode("utf-8") if node is not None else ""
@@ -495,11 +533,50 @@ class _Call:
     declaration: _Method | None = None
     sink_category: str | None = None
     constant: frozenset[int] | None = None
+    sink_skill_id: str | None = None
+    sink_source: str = "index"
+    weak_match: bool = False
 
 
 class JavaIndex:
-    def __init__(self, index: _Index, root: Path, paths: list[Path]):
+    def __init__(self, index: _Index, root: Path, paths: list[Path], *, extra_rules: Any = None):
         self.index = index
+        self.extra_rules = extra_rules
+        self.sinks: dict[tuple[str, str], str] = dict(_SINKS)
+        self.sink_skills: dict[tuple[str, str], str] = {}
+        self.sink_sources: dict[tuple[str, str], str] = {}
+        self.simple_rule_sinks: dict[tuple[str, str], tuple[str, str, str]] = {}
+        self.external_types: set[str] = set(_EXTERNAL_TYPES)
+        self.extra_entry_annotations: dict[str, str] = {}
+        self.extra_entry_bases: list[tuple[str, set[str], str]] = []
+        if extra_rules is not None:
+            for rule in getattr(extra_rules, "extra_sinks", ()):
+                r_owner = str(rule.owner).removeprefix("java:").strip()
+                r_method = str(rule.method).strip()
+                r_skill = str(rule.skill_id).strip()
+                r_cat = str(rule.category or r_skill).strip()
+                if r_owner and r_method:
+                    self.sinks[(r_owner, r_method)] = r_cat
+                    self.sink_skills[(r_owner, r_method)] = r_skill
+                    self.sink_sources[(r_owner, r_method)] = "recon_rule"
+                    self.external_types.add(r_owner)
+                    if "." not in r_owner:
+                        self.simple_rule_sinks[(r_owner, r_method)] = (r_owner, r_cat, r_skill)
+            for rule in getattr(extra_rules, "entry_annotations", ()):
+                ann = str(rule.annotation).lstrip("@").rsplit(".", 1)[-1].strip()
+                if ann:
+                    self.extra_entry_annotations[ann] = str(rule.kind or "web").strip()
+            for rule in getattr(extra_rules, "entry_base_classes", ()):
+                base = str(rule.base_class).removeprefix("java:").strip()
+                if base:
+                    methods = {str(m).strip() for m in getattr(rule, "methods", ()) if str(m).strip()}
+                    self.extra_entry_bases.append((base, methods, str(rule.kind or "web").strip()))
+                    self.external_types.add(base)
+            for rule in getattr(extra_rules, "extra_controls", ()):
+                tname = str(rule.type_name).removeprefix("java:").lstrip("@").strip()
+                if tname:
+                    self.external_types.add(tname)
+
         self.classes: dict[str, _Class] = {}
         self.methods: dict[str, _Method] = {}
         self.calls: list[_Call] = []
@@ -559,7 +636,7 @@ class JavaIndex:
         source = owner.source
         if first in source.imports:
             return source.imports[first] + dot + rest + suffix + dimensions
-        if base in self.classes or base in _EXTERNAL_TYPES or (dot and first[0].islower()):
+        if base in self.classes or base in self.external_types or (dot and first[0].islower()):
             return raw
         local = f"{source.package}.{base}" if source.package else base
         scope = owner
@@ -572,7 +649,7 @@ class JavaIndex:
             return local + suffix + dimensions
         candidates = {
             f"{package}.{base}" for package in [*source.wildcards, "java.lang"]
-            if f"{package}.{base}" in _EXTERNAL_TYPES or f"{package}.{base}" in self.classes
+            if f"{package}.{base}" in self.external_types or f"{package}.{base}" in self.classes
         }
         if len(candidates) == 1:
             return candidates.pop() + suffix + dimensions
@@ -694,7 +771,10 @@ class JavaIndex:
         class_annotations = _annotations(cls.node)
         method_names = {_annotation_name(ann) for ann in annotations}
         class_names = {_annotation_name(ann) for ann in class_annotations}
-        ancestors = {p.rsplit(".", 1)[-1] for p in self.lineage(cls.name)}
+        cls_lineage = set(self.lineage(cls.name))
+        ancestors = {p.rsplit(".", 1)[-1] for p in cls_lineage}
+        parent_lineage = cls_lineage - {cls.name}
+        parent_ancestors = {p.rsplit(".", 1)[-1] for p in parent_lineage}
         flags = _flags(method.node)
         comment = method.node.prev_named_sibling
         class_comment = cls.node.prev_named_sibling
@@ -712,7 +792,7 @@ class JavaIndex:
             self.index.add_target(method.id, "entry", "web", _route(class_annotations, annotations, _WEB_MAPPINGS))
         elif "Path" in method_names or "Path" in class_names and method_names & {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}:
             self.index.add_target(method.id, "entry", "jaxrs", _route(class_annotations, annotations, {"Path"}))
-        elif "HttpServlet" in ancestors and name in {"doGet", "doPost"}:
+        elif "HttpServlet" in ancestors and name in {"doGet", "doPost", "doPut", "doDelete", "doPatch", "service"}:
             self.index.add_target(method.id, "entry", "servlet", name)
         elif "Filter" in ancestors and name == "doFilter":
             self.index.add_target(method.id, "entry", "filter", name)
@@ -720,6 +800,14 @@ class JavaIndex:
             self.index.add_target(method.id, "entry", "interceptor", name)
         elif ancestors & {"HttpMessageConverter", "AbstractHttpMessageConverter"} and name == "read":
             self.index.add_target(method.id, "entry", "converter", name)
+        elif "OnMessage" in method_names:
+            self.index.add_target(method.id, "entry", "websocket", name)
+        elif ancestors & {"ChannelInboundHandler", "ChannelInboundHandlerAdapter", "SimpleChannelInboundHandler"} and name in {"channelRead", "channelRead0"}:
+            self.index.add_target(method.id, "entry", "netty", name)
+        elif method_names & {"QueryMapping", "MutationMapping", "SubscriptionMapping"}:
+            self.index.add_target(method.id, "entry", "graphql", name)
+        elif "ActionSupport" in ancestors and name == "execute" and "public" in flags:
+            self.index.add_target(method.id, "entry", "web", name)
         if ("DubboService" in class_names or "HessianServiceExporter" in ancestors) and "public" in flags:
             self.index.add_target(method.id, "entry", "rpc", name)
         if method_names & {"KafkaListener", "RabbitListener"} or (
@@ -728,6 +816,24 @@ class JavaIndex:
             self.index.add_target(method.id, "entry", "mq", name)
         if "Scheduled" in method_names:
             self.index.add_target(method.id, "entry", "scheduled", name)
+        # Project-specific Recon discovery rules (annotations & base classes)
+        for ann_simple, entry_kind in self.extra_entry_annotations.items():
+            if ann_simple in method_names:
+                self.index.add_target(
+                    method.id, "entry", entry_kind,
+                    _route(class_annotations, annotations, {ann_simple}) or name,
+                    source="recon_rule",
+                )
+            elif ann_simple in class_names and "public" in flags and name not in _OBJECT_METHODS and not name.startswith("_"):
+                self.index.add_target(method.id, "entry", entry_kind, name, source="recon_rule")
+        for base_cls, allowed_methods, entry_kind in self.extra_entry_bases:
+            base_simple = base_cls.rsplit(".", 1)[-1]
+            if base_cls in parent_lineage or base_simple in parent_ancestors:
+                if allowed_methods:
+                    if name in allowed_methods:
+                        self.index.add_target(method.id, "entry", entry_kind, name, source="recon_rule")
+                elif "public" in flags and name not in _OBJECT_METHODS:
+                    self.index.add_target(method.id, "entry", entry_kind, name, source="recon_rule")
         if pojo and "private" not in flags and len(self.index.targets) == previous_targets:
             self.index.add_target(method.id, "entry", "pojo", name)
 
@@ -812,15 +918,22 @@ class JavaIndex:
     def _sink_target(self, sink: _Call, site: _Call, *, constant: bool, origin_id: str | None = None) -> str:
         path = site.method.owner.source.path
         pattern = f"{sink.owner}#{sink.name}"
+        extra_details: dict[str, Any] = {}
+        if sink.sink_skill_id:
+            extra_details["skill_id"] = sink.sink_skill_id
+        if sink.weak_match:
+            extra_details["weak_match"] = True
         return self.index.add_target(
             sink.destination, "sink", sink.sink_category, pattern,
             site_key=f"{path}:{site.node.start_point.row + 1}:{site.node.start_point.column + 1}"
                      f":{sink.method.id}:{sink.node.start_byte}",
+            source=sink.sink_source,
             caller_symbol=sink.method.id,
             context_symbol=site.method.id if site is not sink else None,
             origin_id=origin_id,
             path=path, line=site.node.start_point.row + 1, end_line=site.node.end_point.row + 1,
             all_args_constant=constant,
+            **extra_details,
         )
 
 
@@ -943,7 +1056,7 @@ class _MethodCalls:
             if raw in bindings:
                 return bindings[raw].type
             name = self.java.resolve_type(self.owner, raw)
-            return name if name in self.java.classes or name in _EXTERNAL_TYPES or raw in self.owner.source.imports else ""
+            return name if name in self.java.classes or name in self.java.external_types or raw in self.owner.source.imports else ""
         if kind in _LITERAL_TYPES:
             literal_type = _LITERAL_TYPES[kind]
             if literal_type == "int" and _text(node)[-1] in "lL":
@@ -981,9 +1094,45 @@ class _MethodCalls:
                 if cls and field_name in cls.fields:
                     return cls.fields[field_name].type
             name = self.java.resolve_type(self.owner, _text(node))
-            if name in self.java.classes or name in _EXTERNAL_TYPES:
+            if name in self.java.classes or name in self.java.external_types:
                 return name
         return ""
+
+    def _imported_sink_match(self, name: str) -> tuple[str, str, str | None, str] | None:
+        """Find a sink `(owner, category, skill_id, source)` in `self.java.sinks` imported by this file."""
+        source = self.owner.source
+        imported_fqcns = set(source.imports.values())
+        imported_pkgs = {fqcn.rpartition(".")[0] for fqcn in imported_fqcns if "." in fqcn}
+        wildcards = set(source.wildcards)
+        matches: list[tuple[int, str, str, str | None, str]] = []
+        for (cand_owner, cand_method), cand_cat in self.java.sinks.items():
+            if cand_method != name:
+                continue
+            cand_pkg = cand_owner.rpartition(".")[0]
+            if cand_owner in imported_fqcns:
+                priority = 0
+            elif cand_pkg and cand_pkg in wildcards:
+                priority = 1
+            elif (
+                cand_pkg
+                and cand_pkg in imported_pkgs
+                and not cand_owner.startswith(("java.", "javax.", "jakarta."))
+            ):
+                priority = 2
+            else:
+                continue
+            matches.append((
+                priority,
+                cand_owner,
+                cand_cat,
+                self.java.sink_skills.get((cand_owner, cand_method)),
+                self.java.sink_sources.get((cand_owner, cand_method), "index"),
+            ))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: (item[0], item[1]))
+        _, owner, cat, skill_id, src = matches[0]
+        return owner, cat, skill_id, src
 
     def _resolve(self, node: Node, bindings: dict[str, _Binding]) -> _Call:
         receiver = node.child_by_field_name("object")
@@ -995,29 +1144,76 @@ class _MethodCalls:
         )
         name = "<init>" if constructor else _text(node.child_by_field_name("name"))
         declaration = self.java.resolve_method(owner, name, arg_types)
+        sinks = self.java.sinks
         api = (owner, name)
         if declaration is None and receiver is None and not constructor:
             imports = self.owner.source.static_imports
             imported = [
                 cls for cls in imports.get(name, []) + imports.get("*", [])
-                if (cls, name) in _SINKS or (cls, name) in _EXTERNAL_RETURNS
+                if (cls, name) in sinks or (cls, name) in _EXTERNAL_RETURNS
                 or self.java.resolve_method(cls, name, arg_types) is not None
             ]
             if len(imported) == 1:
                 owner = imported[0]
                 declaration = self.java.resolve_method(owner, name, arg_types)
                 api = (owner, name)
-        if declaration is None and api not in _SINKS:
+        if declaration is None and api not in sinks:
             api = next(((parent, name) for parent in self.java.lineage(owner)
-                        if (parent, name) in _SINKS and name != "<init>"), api)
+                        if (parent, name) in sinks and name != "<init>"), api)
+
         call_owner = declaration.owner.name if declaration else api[0]
+        sink_source = "index"
+        sink_skill_id: str | None = None
+        weak_match = False
+
+        # Match Recon-injected custom sinks even when `declaration` exists locally inside the snapshot.
+        rule_api: tuple[str, str] | None = None
+        if call_owner:
+            if (call_owner, name) in self.java.sink_sources:
+                rule_api = (call_owner, name)
+            else:
+                rule_api = next(
+                    ((parent, name) for parent in self.java.lineage(call_owner)
+                     if (parent, name) in self.java.sink_sources and name != "<init>"),
+                    None,
+                )
+        if rule_api is not None:
+            api = rule_api
+            category = sinks.get(rule_api)
+            sink_source = self.java.sink_sources[rule_api]
+            sink_skill_id = self.java.sink_skills.get(rule_api)
+        elif call_owner and (call_owner.rsplit(".", 1)[-1], name) in self.java.simple_rule_sinks:
+            _, category, sink_skill_id = self.java.simple_rule_sinks[(call_owner.rsplit(".", 1)[-1], name)]
+            sink_source = "recon_rule"
+        elif declaration is None:
+            category = sinks.get(api)
+            if category is None and not constructor and owner == "":
+                # High-precision weak-match fallback when chained/decompiled receiver type is unknown.
+                if name in _STRONG_WEAK_SINK_METHODS:
+                    imp_hit = self._imported_sink_match(name)
+                    if imp_hit is not None:
+                        call_owner, category, sink_skill_id, sink_source = imp_hit
+                    else:
+                        call_owner, category = _STRONG_WEAK_SINK_METHODS[name]
+                    api = (call_owner, name)
+                    weak_match = True
+                elif name in _IMPORT_GATED_WEAK_SINK_METHODS or any(
+                    r_method == name for _, r_method in self.java.sink_sources
+                ):
+                    imp_hit = self._imported_sink_match(name)
+                    if imp_hit is not None:
+                        call_owner, category, sink_skill_id, sink_source = imp_hit
+                        api = (call_owner, name)
+                        weak_match = True
+        else:
+            category = None
+
         types = arg_types
         if api == (_PROCESS_BUILDER, "<init>") or (api == (_PROCESS_BUILDER, "command") and arguments):
             types = ("java.util.List",) if arg_types == ("java.util.List",) else (_STRING + "[]",)
         destination = declaration.id if declaration else java_symbol_id(
             call_owner or _text(receiver) or "?", name, tuple(kind or "?" for kind in types),
         )
-        category = _SINKS.get(api) if declaration is None else None
         return_type = declaration.return_type if declaration else (
             owner if constructor else _EXTERNAL_RETURNS.get(api, "")
         )
@@ -1027,7 +1223,9 @@ class _MethodCalls:
         constants = [_constant(arg, bindings) for arg in arguments]
         constant = None
         if category is not None:
-            if api == (_PROCESS_BUILDER, "start"):
+            if weak_match:
+                constant = None  # Never constant-prune a weak-matched sink call.
+            elif api == (_PROCESS_BUILDER, "start"):
                 previous = self.calls.get(receiver)
                 if previous and previous.owner == _PROCESS_BUILDER and previous.name in {"<init>", "command"}:
                     constant = previous.constant
@@ -1049,4 +1247,5 @@ class _MethodCalls:
                 if declaration else category is not None or api in _EXTERNAL_RETURNS
             ),
             declaration=declaration, sink_category=category, constant=constant,
+            sink_skill_id=sink_skill_id, sink_source=sink_source, weak_match=weak_match,
         )

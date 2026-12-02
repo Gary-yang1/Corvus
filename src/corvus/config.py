@@ -51,7 +51,7 @@ class SkillsConfig(_Section):
 class TargetsConfig(_Section):
     auto: bool = True
     sources: list[str] = Field(default_factory=lambda: ["index"])
-    include: list[str] = Field(default_factory=list)
+    include: list[str | dict[str, Any]] = Field(default_factory=list)
 
 
 class PrefilterConfig(_Section):

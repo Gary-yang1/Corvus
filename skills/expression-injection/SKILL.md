@@ -38,6 +38,11 @@ prefilter:
     - "org.apache.commons.jexl3.JexlEngine#createExpression"
     - "org.apache.commons.jexl3.JexlEngine#createScript"
     - "org.apache.commons.text.StringSubstitutor#replace"
+  fallback_patterns:
+    - '\bAviatorEvaluator(?:Instance)?\s*\.\s*(?:execute|compile)\s*\('
+    - '\bExpressRunner\b.*\.\s*execute\s*\('
+    - '\b(?:QLExpress|Beetl|GroupTemplate|JexlExpression|SpelExpression)\b'
+    - '\b(?:OgnlUtil|MVEL2|GroovyScriptEngine|FelEngine|Janino)\b'
   exclude_when: all_sink_args_compile_time_constants
   slice_depth: 12
 

@@ -20,11 +20,35 @@ import time
 from typing import Any
 
 from .agents.base import AgentAdapter, AgentRequest, AgentResponse
-from .agents.prompts import build_analyze_prompt, build_recon_prompt, build_simple_prompt
-from .agents.schemas import AnalyzeOutput, EvidenceItem, FollowupOutput, ReconOutput, StepAnswer
+from .agents.mock_adapter import MockAgentAdapter
+from .agents.prompts import (
+    build_analyze_prompt,
+    build_recon_audit_prompt,
+    build_recon_prompt,
+    build_simple_prompt,
+)
+from .agents.schemas import (
+    AnalyzeOutput,
+    EvidenceItem,
+    ExtraTarget,
+    FollowupOutput,
+    ReconAuditOutput,
+    ReconOutput,
+    StepAnswer,
+)
 from .config import CorvusConfig
+from .discovery import (
+    DiscoveryRules,
+    analyze_coverage_anomalies,
+    load_discovery_rules,
+    merge_discovery_rules,
+    resolve_target_symbols,
+    save_discovery_rules,
+    upsert_target_with_details,
+    validate_discovery_rules,
+)
 from .explore_events import ExploreEventRecorder
-from .indexer.query import q_deps, q_entries, q_filters, q_sinks
+from .indexer.query import build_index, q_deps, q_entries, q_filters, q_sinks
 from .mcp_broker import ToolBroker
 from .models import (
     AttemptRecord,
@@ -46,9 +70,11 @@ from .models import (
     TaskStatus,
     TaskType,
     UnitConclusion,
+    UnitMode,
     UnitStatus,
 )
 from .planner import PlanEstimate, build_plan, record_usage_stats
+from .prefilter import generate_and_prefilter_units
 from .scoring import compute_hypothesis_score, compute_path_key, compute_root_key
 from .store import BlackboardStore
 from .tools.protocol import RunContext
@@ -154,6 +180,25 @@ class ChallengeBatchSummary:
     recovered_tasks: list[str] = field(default_factory=list)
 
 
+@dataclass
+class ReconRunSummary:
+    run_id: str
+    conventions_proposed: int = 0
+    rules_applied: dict[str, int] = field(default_factory=dict)
+    rejected_rules: list[str] = field(default_factory=list)
+    reindexed: bool = False
+    audit_executed: bool = False
+    targets_before: int = 0
+    targets_after: int = 0
+    units_before: int = 0
+    units_after: int = 0
+    retained_before: int = 0
+    retained_after: int = 0
+    added_extra_targets: list[str] = field(default_factory=list)
+    rejected_extra_targets: list[str] = field(default_factory=list)
+    rules_path: str | None = None
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -224,6 +269,7 @@ class BlackboardScheduler:
         self._broker_adapters = list({id(a): a for a, _ in broker._operations.values()}.values())
         self._prev_rejections: dict[str, str] = {}
         self._rejection_lock = threading.Lock()
+        self.last_recon_summary: ReconRunSummary | None = None
 
         store.get_run(self.run_id)
         with store.transaction() as conn:
@@ -233,7 +279,15 @@ class BlackboardScheduler:
     # ---------------------------------------------------------------- helpers
 
     def _adapter_for(self, role: str) -> AgentAdapter:
-        for key in (role, "ranker" if role == "rank" else role, "rank" if role == "ranker" else role, "default"):
+        candidates = [role]
+        if role == "recon_audit":
+            candidates.append("recon")
+        elif role == "rank":
+            candidates.append("ranker")
+        elif role == "ranker":
+            candidates.append("rank")
+        candidates.append("default")
+        for key in candidates:
             if key in self.adapters:
                 return self.adapters[key]
         raise KeyError(f"no AgentAdapter registered for role '{role}'")
@@ -241,11 +295,15 @@ class BlackboardScheduler:
     def _model_for(self, role: str) -> str:
         cfg_key = "ranker" if role == "rank" else role
         agent_cfg = self.config.agents.get(cfg_key)
+        if agent_cfg is None and role == "recon_audit":
+            agent_cfg = self.config.agents.get("recon")
         return agent_cfg.model if agent_cfg else ""
 
     def _timeout_for(self, role: str) -> int:
         cfg_key = "ranker" if role == "rank" else role
         agent_cfg = self.config.agents.get(cfg_key)
+        if agent_cfg is None and role == "recon_audit":
+            agent_cfg = self.config.agents.get("recon")
         return agent_cfg.timeout_s if agent_cfg else 600
 
     def _make_worker_broker(self, worker_store: BlackboardStore) -> ToolBroker:
@@ -303,6 +361,8 @@ class BlackboardScheduler:
         self,
         conn_store: BlackboardStore,
         allowed_types: tuple[TaskType, ...] = _ALL_TASK_TYPES,
+        *,
+        role_override: str | None = None,
     ) -> tuple[TaskRecord, int, int, str] | None:
         """Atomically claim the highest-priority pending task and open a leased `running` attempt."""
         placeholders = ",".join("?" * len(allowed_types))
@@ -335,7 +395,7 @@ class BlackboardScheduler:
             conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task_id,))
             task = conn_store.get_task(task_id)
             db_no, logical_no = self._next_attempt_no(conn_store, task_id)
-            role = _role_for_task(task.type)
+            role = role_override or _role_for_task(task.type)
             model = self._model_for(role)
             lease_until = _iso(_utc_now() + timedelta(seconds=self.lease_ttl_s))
             conn_store.insert_attempt(AttemptRecord(
@@ -607,8 +667,203 @@ class BlackboardScheduler:
         tree = "\n".join(files[:200])
         return overview, deps, tree
 
-    def run_recon(self) -> ReconOutput:
-        """Execute the single Recon task, store proposed conventions + active refs, and set gate status."""
+    def _persist_extra_targets(
+        self,
+        items: list[ExtraTarget],
+        *,
+        source: str,
+    ) -> tuple[list[str], list[str]]:
+        """Validate `extra_targets` against snapshot symbols and persist valid ones with `index_details`."""
+        added: list[str] = []
+        rejected: list[str] = []
+        for item in items:
+            kind = str(item.kind).strip().lower()
+            if kind not in ("entry", "sink", "config"):
+                rejected.append(f"{item.symbol}: invalid kind '{item.kind}'")
+                continue
+            skill_id = item.skill_id.strip() if item.skill_id else None
+            if skill_id and skill_id not in self.skills:
+                rejected.append(f"{item.symbol}: unknown skill_id '{skill_id}'")
+                continue
+            matches = resolve_target_symbols(self.store, item.symbol)
+            if not matches:
+                rejected.append(f"{item.symbol}: symbol not found in snapshot index")
+                continue
+            if item.path:
+                by_path = [m for m in matches if m.path == item.path]
+                if by_path:
+                    matches = by_path
+            for sym in matches:
+                suffix = f"{source}:{skill_id}" if skill_id else source
+                target = TargetSymbol(
+                    id=f"{kind}:{sym.id}@{suffix}",
+                    symbol_id=sym.id,
+                    target_kind=UnitMode(kind),
+                    protocol_or_category=suffix,
+                    path_or_pattern=item.reason or sym.signature or sym.id,
+                    source=source,
+                    enabled=True,
+                )
+                details: dict[str, Any] = {"reason": item.reason}
+                if skill_id:
+                    details["skill_id"] = skill_id
+                if kind == "sink":
+                    details["caller_symbol"] = sym.id
+                    details["all_args_constant"] = False
+                path = item.path or sym.path
+                if path:
+                    details["path"] = path
+                line = item.line or sym.start_line
+                if line is not None:
+                    details["line"] = line
+                if sym.end_line is not None:
+                    details["end_line"] = sym.end_line
+                upsert_target_with_details(self.store, target, details)
+                added.append(sym.id)
+        return added, rejected
+
+    def _run_recon_audit_phase(
+        self,
+        anomalies_report: str,
+        merged_rules: DiscoveryRules,
+        rejected_rules: list[str],
+    ) -> tuple[DiscoveryRules, Path | None, bool, list[str], list[str]]:
+        """Phase 3: run `recon_audit` agent on coverage anomalies and incrementally update targets/units."""
+        task_id = f"T-recon-audit-{self.run_id}"
+        dedup_key = f"recon_audit:{self.run_id}"
+        self.store.enqueue_task(TaskRecord(
+            id=task_id,
+            type=TaskType.recon,
+            dedup_key=dedup_key,
+            status=TaskStatus.pending,
+            attempts_left=2,
+        ))
+        claimed = self._claim_next_task(self.store, (TaskType.recon,), role_override="recon_audit")
+        if claimed is None:
+            return merged_rules, None, False, [], []
+        task, db_no, logical_no, _ = claimed
+        role = "recon_audit"
+        model = self._model_for(role)
+        token = self.broker.issue_attempt_token(task.id, db_no, role, ttl_s=self.lease_ttl_s)
+        stop_hb, hb_thread = self._start_lease_heartbeat(task.id, db_no, token)
+        rules_path: Path | None = None
+        reindexed = False
+        added_targets: list[str] = []
+        rejected_targets: list[str] = []
+        try:
+            prompt = build_recon_audit_prompt(
+                list(self.skills.values()),
+                anomalies_report,
+                merged_rules,
+            )
+            req = AgentRequest(
+                role=role,
+                system=prompt.system,
+                user=prompt.user,
+                model=model,
+                timeout_s=self._timeout_for(role),
+                run_dir=self.run_dir,
+                attempt_token=token,
+                attempt_no=logical_no,
+                context={
+                    "run_id": self.run_id,
+                    "task_id": task.id,
+                    "skill_ids": list(self.skills),
+                    "coverage_report": anomalies_report,
+                },
+            )
+            resp = self._adapter_for(role).run(req)
+            audit_parsed = ReconAuditOutput.model_validate(resp.parsed.model_dump(mode="json"))
+            idem_key, existing = self.check_idempotent_commit(
+                self.store, task.id, db_no, audit_parsed.model_dump(mode="json"),
+            )
+            if existing is None:
+                in_scope = self._in_scope_paths(self.store)
+                for item in audit_parsed.evidence:
+                    vr = verify_evidence(
+                        self.src_root, self.store, self.run_id,
+                        EvidenceInput(**item.model_dump(mode="json")),
+                        in_scope_paths=in_scope,
+                    )
+                    if isinstance(vr, VerifiedEvidence):
+                        ev_id = f"ev:recon_audit:{item.key}"
+                        self.store.insert_evidence(vr.to_evidence_record(
+                            ev_id, producer="recon_audit", attempt_ref=f"{task.id}#{db_no}",
+                        ))
+
+                clean_extra, extra_rejected = validate_discovery_rules(
+                    audit_parsed.extra_rules, self.store, self.skills, src_root=self.src_root,
+                )
+                rejected_rules.extend(extra_rejected)
+                if not clean_extra.is_empty():
+                    merged_rules = merge_discovery_rules(merged_rules, clean_extra)
+                    rules_path = save_discovery_rules(self.run_dir, merged_rules)
+                audit_needs_reindex = bool(
+                    clean_extra.entry_annotations
+                    or clean_extra.entry_base_classes
+                    or clean_extra.extra_sinks
+                    or clean_extra.extra_controls
+                )
+                if audit_needs_reindex and self.src_root.is_dir():
+                    build_index(self.store, self.run_id, self.src_root, extra_rules=merged_rules)
+                    reindexed = True
+
+                added_targets, rejected_targets = self._persist_extra_targets(
+                    audit_parsed.extra_targets, source="recon_audit",
+                )
+                if audit_needs_reindex or clean_extra.fallback_keywords or added_targets:
+                    generate_and_prefilter_units(
+                        self.store,
+                        self.run_id,
+                        list(self.skills.values()),
+                        closure_depth=self.config.prefilter.closure_depth,
+                        src_root=self.src_root,
+                        discovery_rules=merged_rules,
+                    )
+
+                self.events.record_attempt_verified(
+                    stage="recon",
+                    agent_role="recon_audit",
+                    task_id=task.id,
+                    attempt_no=logical_no,
+                    detail={
+                        "detail": (
+                            f"recon_audit added {len(added_targets)} target(s), "
+                            f"{clean_extra.total_rules()} extra rule(s)"
+                        ),
+                        "added_targets": added_targets,
+                        "rejected_targets": rejected_targets,
+                    },
+                )
+            self._finish_attempt(
+                self.store, task.id, db_no, role, model, "succeeded",
+                idem_key=idem_key,
+                receipt=existing or f"recon_audit:{len(added_targets)}",
+                tokens_in=resp.tokens_in,
+                tokens_out=resp.tokens_out,
+                cost=resp.cost,
+            )
+            self.store.update_task_status(task.id, TaskStatus.succeeded)
+        except Exception as exc:
+            self._finish_attempt(self.store, task.id, db_no, role, model, "failed", receipt=str(exc))
+            self.store.update_task_status(task.id, TaskStatus.failed)
+            raise
+        finally:
+            stop_hb.set()
+            hb_thread.join(timeout=1.0)
+            self.broker.revoke_attempt_token(token)
+        return merged_rules, rules_path, reindexed, added_targets, rejected_targets
+
+    def run_recon(self, *, audit_coverage: bool = True) -> ReconOutput:
+        """Execute 3-stage Recon closed loop: Phase 1 rules/conventions -> Phase 2 re-index -> Phase 3 coverage audit."""
+        targets_before = len(self.store.list_targets())
+        units_before_list = self.store.list_units()
+        units_before = len(units_before_list)
+        retained_before = sum(
+            1 for u in units_before_list if u.applicable and u.status != UnitStatus.not_applicable
+        )
+
+        # ---- Phase 1: Agent identifies tech stack, conventions, active_refs, discovery_rules
         task_id = f"T-recon-{self.run_id}"
         dedup_key = f"recon:{self.run_id}"
         self.store.enqueue_task(TaskRecord(
@@ -626,6 +881,8 @@ class BlackboardScheduler:
         model = self._model_for(role)
         token = self.broker.issue_attempt_token(task.id, db_no, role, ttl_s=self.lease_ttl_s)
         stop_hb, hb_thread = self._start_lease_heartbeat(task.id, db_no, token)
+        phase1_added_targets: list[str] = []
+        phase1_rejected_targets: list[str] = []
         try:
             overview, deps, tree = self._build_recon_context()
             prompt = build_recon_prompt(list(self.skills.values()), overview, deps, tree)
@@ -707,24 +964,21 @@ class BlackboardScheduler:
                             ))
 
                 if parsed.extra_targets:
-                    self.store.upsert_targets([
-                        TargetSymbol(
-                            id=f"{t.kind}:{t.symbol}@recon",
-                            symbol_id=t.symbol,
-                            target_kind=t.kind,
-                            protocol_or_category="recon",
-                            path_or_pattern=t.reason,
-                            source="recon",
-                        )
-                        for t in parsed.extra_targets
-                    ])
+                    phase1_added_targets, phase1_rejected_targets = self._persist_extra_targets(
+                        parsed.extra_targets, source="recon",
+                    )
 
                 self.events.record_attempt_verified(
                     stage="recon",
                     agent_role="recon",
                     task_id=task.id,
                     attempt_no=logical_no,
-                    detail={"detail": f"recon proposed {len(parsed.conventions)} convention(s)"},
+                    detail={
+                        "detail": (
+                            f"recon proposed {len(parsed.conventions)} convention(s), "
+                            f"{parsed.discovery_rules.total_rules()} discovery rule(s)"
+                        ),
+                    },
                 )
             self._finish_attempt(
                 self.store, task.id, db_no, role, model, "succeeded",
@@ -743,6 +997,89 @@ class BlackboardScheduler:
             stop_hb.set()
             hb_thread.join(timeout=1.0)
             self.broker.revoke_attempt_token(token)
+
+        # ---- Phase 2: Deterministic guardrail validation + full re-index + incremental prefilter
+        existing_rules = load_discovery_rules(self.run_dir)
+        clean_rules, rejected_reasons = validate_discovery_rules(
+            parsed.discovery_rules, self.store, self.skills, src_root=self.src_root,
+        )
+        merged_rules = merge_discovery_rules(existing_rules, clean_rules)
+        rules_path: Path | None = None
+        if not clean_rules.is_empty():
+            rules_path = save_discovery_rules(self.run_dir, merged_rules)
+
+        needs_reindex = bool(
+            clean_rules.entry_annotations
+            or clean_rules.entry_base_classes
+            or clean_rules.extra_sinks
+            or clean_rules.extra_controls
+        )
+        reindexed = False
+        if needs_reindex and self.src_root.is_dir():
+            build_index(self.store, self.run_id, self.src_root, extra_rules=merged_rules)
+            reindexed = True
+
+        if reindexed or clean_rules.fallback_keywords or phase1_added_targets:
+            generate_and_prefilter_units(
+                self.store,
+                self.run_id,
+                list(self.skills.values()),
+                closure_depth=self.config.prefilter.closure_depth,
+                src_root=self.src_root,
+                discovery_rules=merged_rules,
+            )
+
+        # ---- Phase 3: Coverage anomaly report & optional `recon_audit` agent pass
+        audit_executed = False
+        all_added_targets = list(phase1_added_targets)
+        all_rejected_targets = list(phase1_rejected_targets)
+        if audit_coverage:
+            anomalies = analyze_coverage_anomalies(
+                self.store, self.skills, rejected_rules=rejected_reasons,
+            )
+            audit_adapter = self._adapter_for("recon_audit")
+            skip_unscripted_mock = (
+                isinstance(audit_adapter, MockAgentAdapter)
+                and not audit_adapter.script["recon_audit"]
+            )
+            if anomalies.has_anomalies and not skip_unscripted_mock:
+                audit_executed = True
+                merged_rules, p3_rules_path, p3_reindexed, p3_added, p3_rejected = self._run_recon_audit_phase(
+                    anomalies.report_text, merged_rules, rejected_reasons,
+                )
+                if p3_rules_path is not None:
+                    rules_path = p3_rules_path
+                reindexed = reindexed or p3_reindexed
+                all_added_targets.extend(p3_added)
+                all_rejected_targets.extend(p3_rejected)
+
+        units_after_list = self.store.list_units()
+        retained_after = sum(
+            1 for u in units_after_list if u.applicable and u.status != UnitStatus.not_applicable
+        )
+        self.last_recon_summary = ReconRunSummary(
+            run_id=self.run_id,
+            conventions_proposed=len(parsed.conventions),
+            rules_applied={
+                "entry_annotations": len(merged_rules.entry_annotations),
+                "entry_base_classes": len(merged_rules.entry_base_classes),
+                "extra_sinks": len(merged_rules.extra_sinks),
+                "extra_controls": len(merged_rules.extra_controls),
+                "fallback_keywords": sum(len(v) for v in merged_rules.fallback_keywords.values()),
+            },
+            rejected_rules=rejected_reasons,
+            reindexed=reindexed,
+            audit_executed=audit_executed,
+            targets_before=targets_before,
+            targets_after=len(self.store.list_targets()),
+            units_before=units_before,
+            units_after=len(units_after_list),
+            retained_before=retained_before,
+            retained_after=retained_after,
+            added_extra_targets=all_added_targets,
+            rejected_extra_targets=all_rejected_targets,
+            rules_path=str(rules_path) if rules_path is not None else None,
+        )
 
         # Decide recon_pending vs ready based on required conventions & budget
         confirmed_keys = {c.key for c in self.store.list_conventions(status="confirmed")}

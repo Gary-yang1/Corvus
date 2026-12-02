@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from ..models import EdgeRecord, SymbolRecord, TargetSymbol
 
@@ -27,6 +27,7 @@ class MapperStatement(SymbolRecord):
 
 
 class SinkSite(TargetSymbol):
+    model_config = ConfigDict(use_enum_values=True, extra="allow")
     caller_symbol: str = ""
     context_symbol: str | None = None
     origin_id: str | None = None
@@ -34,6 +35,9 @@ class SinkSite(TargetSymbol):
     line: int | None = None
     end_line: int | None = None
     all_args_constant: bool = False
+    skill_id: str | None = None
+    weak_match: bool = False
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -66,12 +70,13 @@ class _Index:
         )
 
     def add_target(
-        self, symbol_id: str, kind: str, category: str, pattern: str, *, site_key: str = "", **details: Any,
+        self, symbol_id: str, kind: str, category: str, pattern: str, *,
+        site_key: str = "", source: str = "index", **details: Any,
     ) -> str:
         target_id = f"{kind}:{symbol_id}@{site_key or category}"
         self.targets[target_id] = TargetSymbol(
             id=target_id, symbol_id=symbol_id, target_kind=kind,
-            protocol_or_category=category, path_or_pattern=pattern,
+            protocol_or_category=category, path_or_pattern=pattern, source=source,
         )
         if details:
             self.details[target_id] = details

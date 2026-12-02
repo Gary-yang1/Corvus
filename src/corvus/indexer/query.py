@@ -18,7 +18,13 @@ _INHERITANCE = {"implements", "extends"}
 _GRAPH = {"call", "dispatch", "mapper", "reads_table", "writes_table", "include"}
 
 
-def build_index(store: BlackboardStore, run_id: str, src_root: Path) -> IndexSummary:
+def build_index(
+    store: BlackboardStore,
+    run_id: str,
+    src_root: Path,
+    *,
+    extra_rules: Any = None,
+) -> IndexSummary:
     """Index the immutable source snapshot belonging to this batch."""
     store.get_run(run_id)
     root = src_root.resolve(strict=True)
@@ -27,10 +33,10 @@ def build_index(store: BlackboardStore, run_id: str, src_root: Path) -> IndexSum
     paths = sorted(path for path in root.rglob("*") if not path.is_symlink() and path.is_file())
     java_paths = [path for path in paths if path.suffix == ".java"]
     index = _Index()
-    java = JavaIndex(index, root, java_paths)
+    java = JavaIndex(index, root, java_paths, extra_rules=extra_rules)
     mappers = index_mybatis(index, java, root, [path for path in paths if path.suffix == ".xml"])
     settings = index_config_dependencies(index, root, paths)
-    index_java_controls(index, java)
+    index_java_controls(index, java, extra_rules=extra_rules)
     java.write_calls()
 
     with store.transaction(immediate=True) as connection:
@@ -43,7 +49,10 @@ def build_index(store: BlackboardStore, run_id: str, src_root: Path) -> IndexSum
         existing = {target.id: target for target in store.list_targets()}
         for target in index.targets.values():
             if target.id in existing:
-                target.enabled = existing[target.id].enabled
+                prev = existing[target.id]
+                target.enabled = prev.enabled
+                if prev.source in {"user", "recon_audit"} and target.source == "index":
+                    target.source = prev.source
         store.insert_symbols(list(index.symbols.values()))
         store.insert_edges(list(index.edges.values()))
         store.upsert_targets(list(index.targets.values()))

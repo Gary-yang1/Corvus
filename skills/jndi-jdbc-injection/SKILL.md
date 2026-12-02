@@ -27,6 +27,10 @@ prefilter:
     - "org.springframework.jdbc.datasource.DriverManagerDataSource#<init>"
     - "com.zaxxer.hikari.HikariConfig#setJdbcUrl"
     - "com.alibaba.druid.pool.DruidDataSource#setUrl"
+  fallback_patterns:
+    - 'jdbc:(?:mysql|mariadb|postgresql|h2|derby|db2|oracle|sqlserver|sqlite|clickhouse):'
+    - '\b(?:ldap|ldaps|rmi|iiop|corbaname)://'
+    - '\b(?:BasicDataSource|ComboPooledDataSource|SimpleDriverDataSource|HikariDataSource)\b'
   config_patterns: ["**/pom.xml", "**/build.gradle", "**/build.gradle.kts", "**/application*.yml", "**/application*.properties"]
   exclude_when: all_sink_args_compile_time_constants
   slice_depth: 12

@@ -264,22 +264,42 @@ def index_config_dependencies(index: _Index, root: Path, paths: list[Path]) -> s
     return indexed
 
 
-def index_java_controls(index: _Index, java: JavaIndex) -> None:
-    def add(symbol_id: str, category: str, control: str) -> None:
-        index.add_target(symbol_id, "config", category, control)
+def index_java_controls(index: _Index, java: JavaIndex, *, extra_rules=None) -> None:
+    effective_controls = dict(_CONTROLS)
+    extra_control_types: set[str] = set()
+    if extra_rules is not None:
+        for rule in getattr(extra_rules, "extra_controls", ()):
+            tname = str(rule.type_name).removeprefix("java:").lstrip("@").strip()
+            if tname:
+                effective_controls[tname] = str(rule.category or "custom_control").strip()
+                extra_control_types.add(tname)
+
+    def add(symbol_id: str, category: str, control: str, *, source: str = "index") -> None:
+        index.add_target(symbol_id, "config", category, control, source=source)
 
     for cls in java.classes.values():
-        if any(_annotation_name(ann) == "Aspect" for ann in _annotations(cls.node)):
+        ann_names = {_annotation_name(ann) for ann in _annotations(cls.node)}
+        if "Aspect" in ann_names:
             add(cls.id, "aspect", "Aspect")
         control_types = set(java.lineage(cls.name))
         control_types.update(binding.type for binding in cls.fields.values())
         control_types.update(method.return_type for methods in cls.methods.values() for method in methods)
-        for control in sorted(control_types.intersection(_CONTROLS)):
-            add(cls.id, _CONTROLS[control], control)
+        for control in sorted(control_types.intersection(effective_controls)):
+            src = "recon_rule" if control in extra_control_types else "index"
+            add(cls.id, effective_controls[control], control, source=src)
+        # Also match extra_controls by simple class name or class annotation
+        if extra_control_types:
+            simple_types = {t.rsplit(".", 1)[-1] for t in control_types} | ann_names
+            for extra_t in sorted(extra_control_types):
+                if extra_t in control_types:
+                    continue
+                if extra_t.rsplit(".", 1)[-1] in simple_types:
+                    add(cls.id, effective_controls[extra_t], extra_t, source="recon_rule")
 
     for call in java.calls:
         control = call.owner.split(".Config", 1)[0]
         if call.owner == "java.io.ObjectInputStream" and call.name == "setObjectInputFilter":
             control = "java.io.ObjectInputFilter"
-        if control in _CONTROLS:
-            add(call.method.owner.id, _CONTROLS[control], control)
+        if control in effective_controls:
+            src = "recon_rule" if control in extra_control_types else "index"
+            add(call.method.owner.id, effective_controls[control], control, source=src)

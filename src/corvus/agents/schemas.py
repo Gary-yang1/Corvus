@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ..discovery import DiscoveryRules
 from ..models import ChallengeVerdict, EvidenceKind, Stance, UnitConclusion, UnitMode
 
 
@@ -110,6 +111,9 @@ class ExtraTarget(_Out):
     symbol: str
     kind: UnitMode
     reason: str = ""
+    skill_id: str | None = None
+    path: str | None = None
+    line: int | None = None
 
 
 # ------------------------------------------------------------ role outputs
@@ -118,6 +122,14 @@ class ReconOutput(_Out):
     conventions: list[ConventionCandidate] = Field(default_factory=list)
     active_references: dict[str, list[str]] = Field(default_factory=dict)   # skill_id -> references/*.md
     extra_targets: list[ExtraTarget] = Field(default_factory=list)
+    discovery_rules: DiscoveryRules = Field(default_factory=DiscoveryRules)
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+
+
+class ReconAuditOutput(_Out):
+    extra_targets: list[ExtraTarget] = Field(default_factory=list)
+    extra_rules: DiscoveryRules = Field(default_factory=DiscoveryRules)
+    coverage_notes: list[str] = Field(default_factory=list)
     evidence: list[EvidenceItem] = Field(default_factory=list)
 
 
@@ -188,6 +200,7 @@ class ChallengeOutput(_Out):
 
 ROLE_SCHEMAS: dict[str, type[_Out]] = {
     "recon": ReconOutput,
+    "recon_audit": ReconAuditOutput,
     "rank": RankOutput,
     "summarize": SummarizeOutput,
     "analyze": AnalyzeOutput,

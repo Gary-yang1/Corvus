@@ -37,6 +37,11 @@ prefilter:
     - "com.esotericsoftware.kryo.Kryo#readClassAndObject"
     - "org.springframework.util.SerializationUtils#deserialize"
     - "org.apache.commons.lang3.SerializationUtils#deserialize"
+  fallback_patterns:
+    - '\b(?:Hessian2?Input|BurlapInput|XMLDecoder|Kryo|FSTConfiguration)\b'
+    - '\bObjectInputStream\b.*\.\s*read(?:Object|Unshared)\s*\('
+    - '\b(?:XStream|Yaml|ObjectMapper)\b.*\.\s*(?:fromXML|load|loadAs|readValue|enableDefaultTyping|activateDefaultTyping)\s*\('
+    - '\bJSON\s*\.\s*(?:parseObject|parse)\s*\('
   config_patterns: ["**/pom.xml", "**/build.gradle", "**/build.gradle.kts", "**/application*.yml", "**/application*.properties"]
   slice_depth: 10
 

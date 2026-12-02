@@ -47,7 +47,7 @@ Sample verified finding produced during the run (`F-001`):
 - **Multi-Agent Blackboard Coordination**: Isolated roles (`Recon`, `Ranker`, `Summarize`, `Analyze`, `Followup`, blind `Challenge`) collaborate exclusively through the append-only SQLite WAL blackboard (`run.db`) and lease-bound tokens.
 - **Controlled MCP Tool Broker (`corvus-mcp`)**: Disables built-in shell/file tools on CLI agents so every code read and index query goes through `corvus-mcp` with audit logs and SHA-256 digests. Automatically hides `decompile.*` tools on source-only runs with no registered binary artifacts.
 - **Program-Verified Evidence & Completeness**: Verifies verbatim snapshot quotes via SHA-256, checks `tool_call_id` and method-summary references before persistence, derives unit status (`verified_safe` / `has_hypothesis` / `partial`) programmatically, and blocks confirmation whenever any required step carries an unresolved `Gap`.
-- **Built-in Multi-Dimensional Indexer, Direct JAR/WAR Auditing & Multi-JDK Support**: Pure-Python `tree-sitter-java` + `lxml` indexing (Java AST, call graph, Web/Servlet/Filter/MQ/RPC entries, RCE/deserialization sinks, MyBatis XML `${}`/`#{}`, `pom.xml`/`application.yml`/`web.xml`), direct auditing of standalone `.jar` and `.war` archives (plain JAR, Spring Boot fat JAR, Java EE WAR via Vineflower / CFR / `javap`), and per-project / per-tool JDK profile switching.
+- **Built-in Multi-Dimensional Indexer, 3-Stage Discovery, Direct JAR/WAR Auditing & Multi-JDK Support**: Pure-Python `tree-sitter-java` + `lxml` indexing (Java AST, call graph, Web/Servlet/Filter/WebSocket/Netty/GraphQL/Struts2/MQ/RPC entries, RCE/deserialization sinks, weak-match & keyword fallbacks, MyBatis XML `${}`/`#{}`, `pom.xml`/`application.yml`/`web.xml`), 3-stage `corvus recon` closed-loop discovery (agent-emitted project rules → deterministic guardrail validation & full re-indexing → coverage anomaly audit), direct auditing of standalone `.jar` and `.war` archives (plain JAR, Spring Boot fat JAR, Java EE WAR via Vineflower / CFR / `javap`), and per-project / per-tool JDK profile switching.
 - **4-View Dual-Graph Workbench (`corvus serve` & `corvus graph`)**:
   - `01 Setup & Gate`: inspect/edit skills, confirm project conventions, tune token budgets;
   - `02 Agent Monitor`: live Neo4j-style Exploration & Attempt Graph showing retries, summary cache hits, pruning, gaps, and Challenge rays;
@@ -109,8 +109,10 @@ corvus init /path/to/java-repo \
 # 2) Review unit counts, hot methods, and token cost estimates
 corvus plan -w .corvus-audit
 
-# 3) (Optional) Run Recon to discover stack conventions, then confirm the gate
-corvus recon --adapter claude -w .corvus-audit
+# 3) (Optional) Run 3-stage Recon (stack conventions + project discovery_rules.json + re-index + coverage audit)
+corvus recon --adapter claude -w .corvus-audit          # pass --no-audit to skip Phase 3 coverage audit
+corvus targets list -w .corvus-audit                    # inspect indexed, recon_rule, recon_audit, fallback & user targets
+corvus targets add com.acme.DbUtil#rawConnect --kind sink --skill jndi-jdbc-injection -w .corvus-audit
 corvus conventions --confirm-all -w .corvus-audit
 
 # 4) Execute the multi-agent scheduler
@@ -281,7 +283,8 @@ To add a new vulnerability class, create `skills/<your-skill>/SKILL.md` (plus op
 |---|---|
 | `corvus init <repo\|app.jar\|app.war> -w <ws>` | Freeze read-only snapshot (repo or decompiled `.jar`/`.war`), build index, and run prefilter |
 | `corvus plan -w <ws>` | Show prefilter breakdown, hot methods, and per-role token/cost estimates |
-| `corvus recon -w <ws>` | Run Recon agent to detect stack conventions and reference docs |
+| `corvus recon [--no-audit] -w <ws>` | Run 3-stage Recon: detect stack conventions & project `discovery_rules.json`, re-index, and audit coverage blind spots |
+| `corvus targets list / add -w <ws>` | List discovered targets (`--kind`, `--source`) or manually add custom entry/sink/config targets into `corvus.yaml` + prefilter |
 | `corvus conventions --confirm-all -w <ws>` | Set and confirm project conventions to satisfy the run gate |
 | `corvus run --adapter claude -w <ws>` | Run multi-agent scheduler (`--model`, `--challenge-adapter`, `--resume`, `--accept-plan`) |
 | `corvus challenge --adapter codex --model ... -w <ws>` | Run blind Challenge on existing hypotheses with custom adapter/model (`--auto-dismiss`, `--auto-confirm`, `--rerun`) |

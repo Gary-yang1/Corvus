@@ -162,6 +162,7 @@ class PrefilterRule(_Model):
     entry_annotations: list[str] = Field(default_factory=list)
     sink_patterns: list[str] = Field(default_factory=list)
     config_patterns: list[str] = Field(default_factory=list)
+    fallback_patterns: list[str] = Field(default_factory=list)
 
 
 class ReferenceDoc(_Model):
