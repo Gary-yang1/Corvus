@@ -582,7 +582,7 @@ def test_t10_scheduler_with_t11_summary_ranker_and_challenge_hooks(tmp_path: Pat
                         },
                     ],
                     "hypotheses": [],
-                    "candidate_summaries": [], "shared_facts": [], "summary_disputes": [], "gaps": [], "followups": [],
+                    "shared_facts": [], "summary_disputes": [], "gaps": [], "followups": [],
                 }
             # pingNode / traceNode reuse S-001 summary and emit a hypothesis
             is_ping = "pingNode" in sym
@@ -612,7 +612,7 @@ def test_t10_scheduler_with_t11_summary_ranker_and_challenge_hooks(tmp_path: Pat
                     "stances": {"e1": "support", "S-001": "support"},
                     "confidence": "high",
                 }],
-                "candidate_summaries": [], "shared_facts": [], "summary_disputes": [], "gaps": [], "followups": [],
+                "shared_facts": [], "summary_disputes": [], "gaps": [], "followups": [],
             }
 
         mock_primary = MockAgentAdapter({
@@ -626,8 +626,8 @@ def test_t10_scheduler_with_t11_summary_ranker_and_challenge_hooks(tmp_path: Pat
         })
         mock_challenge = MockAgentAdapter({
             "challenge": [
-                {"verdict": "not_found", "counter_claim": "no sanitizer found", "evidence": [], "searched": [tc.tool_call_id], "refutes_summary_facts": []},
-                {"verdict": "not_found", "counter_claim": "no sanitizer found", "evidence": [], "searched": [tc.tool_call_id], "refutes_summary_facts": []},
+                {"verdict": "not_found", "counter_claim": "no sanitizer found", "evidence": [], "searched": [tc.tool_call_id]},
+                {"verdict": "not_found", "counter_claim": "no sanitizer found", "evidence": [], "searched": [tc.tool_call_id]},
             ],
         })
         cfg.concurrency["agents"] = 1
@@ -732,7 +732,6 @@ def test_concurrent_summary_and_challenge_id_allocation_no_overwrite(tmp_path: P
                     "counter_claim": f"no sanitizer for {hid}",
                     "evidence": [],
                     "searched": [tc.tool_call_id],
-                    "refutes_summary_facts": [],
                 }],
             })
             ch_barrier.wait()
@@ -821,7 +820,7 @@ def test_concurrent_scheduler_sample_preserves_all_hot_summaries_and_challenges(
                         "stances": {"e1": "support"},
                         "confidence": "high",
                     }],
-                    "candidate_summaries": [], "shared_facts": [], "summary_disputes": [], "gaps": [], "followups": [],
+                    "shared_facts": [], "summary_disputes": [], "gaps": [], "followups": [],
                 }
             step_ids = req.context["step_ids"]
             return {
@@ -829,7 +828,7 @@ def test_concurrent_scheduler_sample_preserves_all_hot_summaries_and_challenges(
                 "conclusion": "incomplete",
                 "evidence": [],
                 "hypotheses": [],
-                "candidate_summaries": [], "shared_facts": [], "summary_disputes": [],
+                "shared_facts": [], "summary_disputes": [],
                 "gaps": [{"key": "g1", "type": "unknown", "need": "skip for summary test"}],
                 "followups": [],
             }
@@ -840,7 +839,6 @@ def test_concurrent_scheduler_sample_preserves_all_hot_summaries_and_challenges(
                 "counter_claim": "no sanitizer found",
                 "evidence": [],
                 "searched": [tc.tool_call_id],
-                "refutes_summary_facts": [],
             }
 
         mock_primary = MockAgentAdapter({

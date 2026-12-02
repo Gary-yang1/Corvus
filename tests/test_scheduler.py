@@ -116,7 +116,6 @@ def _preview_valid_output(tc_filters_id: str) -> dict:
                 "confidence": "high",
             }
         ],
-        "candidate_summaries": [],
         "shared_facts": [],
         "summary_disputes": [],
         "gaps": [],
@@ -165,7 +164,6 @@ def _member_safe_output(tc_filters_id: str) -> dict:
             },
         ],
         "hypotheses": [],
-        "candidate_summaries": [],
         "shared_facts": [],
         "summary_disputes": [],
         "gaps": [],
@@ -312,7 +310,6 @@ def test_followup_dedup_depth_limit_and_unit_finalization(tmp_path: Path):
             "conclusion": "incomplete",
             "evidence": [],
             "hypotheses": [],
-            "candidate_summaries": [],
             "shared_facts": [],
             "summary_disputes": [],
             "gaps": [],
@@ -619,7 +616,7 @@ def test_parallel_workers_priority_order_and_v1_hooks(tmp_path: Path):
                     return _member_safe_output(tc_par.tool_call_id)
                 return {
                     "steps": {}, "conclusion": "incomplete", "evidence": [], "hypotheses": [],
-                    "candidate_summaries": [], "shared_facts": [], "summary_disputes": [],
+                    "shared_facts": [], "summary_disputes": [],
                     "gaps": [{"key": "g", "step": "resolve_sink", "type": "missing_artifact", "need": "external"}],
                     "followups": [],
                 }

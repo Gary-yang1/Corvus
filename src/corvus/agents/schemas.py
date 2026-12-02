@@ -65,14 +65,6 @@ class HypothesisOut(_Out):
     confidence: Literal["low", "medium", "high"] = "medium"
 
 
-class CandidateSummary(_Out):
-    symbol: str
-    facts: dict[str, Any] = Field(default_factory=dict)
-    taint_flows: list[TaintFlow] = Field(default_factory=list)
-    evidence: list[str] = Field(default_factory=list)
-    uses: list[str] = Field(default_factory=list)
-
-
 class SharedFactOut(_Out):
     scope: str
     kind: str
@@ -150,7 +142,6 @@ class AnalyzeOutput(_Out):
     conclusion: UnitConclusion
     evidence: list[EvidenceItem] = Field(default_factory=list)
     hypotheses: list[HypothesisOut] = Field(default_factory=list)
-    candidate_summaries: list[CandidateSummary] = Field(default_factory=list)
     shared_facts: list[SharedFactOut] = Field(default_factory=list)
     summary_disputes: list[SummaryDispute] = Field(default_factory=list)
     gaps: list[GapOut] = Field(default_factory=list)
@@ -171,7 +162,16 @@ class AnalyzeOutput(_Out):
 class FollowupOutput(_Out):
     steps: dict[str, StepAnswer] = Field(default_factory=dict)
     evidence: list[EvidenceItem] = Field(default_factory=list)
+    hypotheses: list[HypothesisOut] = Field(default_factory=list)
     gaps: list[GapOut] = Field(default_factory=list)
+    followups: list[FollowupRequest] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _unique_evidence_keys(self) -> "FollowupOutput":
+        keys = [e.key for e in self.evidence]
+        if len(keys) != len(set(keys)):
+            raise ValueError(f"duplicate evidence keys: {keys}")
+        return self
 
 
 class ChallengeOutput(_Out):
@@ -187,7 +187,6 @@ class ChallengeOutput(_Out):
         default_factory=list,
         description="verdict='not_found' 时必填：本轮独立调用 corvus-mcp 返回的真实 tool_call_id 列表",
     )
-    refutes_summary_facts: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _verdict_backed(self) -> "ChallengeOutput":

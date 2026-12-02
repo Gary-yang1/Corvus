@@ -6,6 +6,7 @@ Aligns with docs/analysis.md §4 and T12 incremental validity_key / SummaryUse c
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Iterable
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -32,9 +33,81 @@ from .models import (
 )
 from .prefilter import build_closure_graph, unit_closure_symbols
 from .store import BlackboardStore
-from .validator import EvidenceInput, Rejection, VerifiedEvidence, verify_evidence
+from .validator import EvidenceInput, Rejection, VerifiedEvidence, resolve_evidence_file, verify_evidence
 
 _CALL_EDGE_KINDS = frozenset({"call", "dispatch", "mapper", "include"})
+_TASK_DEPS_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS scheduler_task_deps (
+        task_id TEXT NOT NULL,
+        depends_on_task_id TEXT NOT NULL,
+        PRIMARY KEY (task_id, depends_on_task_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_scheduler_task_deps_dep
+    ON scheduler_task_deps(depends_on_task_id)
+    """,
+)
+
+
+def ensure_task_deps_table(store: BlackboardStore) -> None:
+    """Create `scheduler_task_deps` if not already initialized by BlackboardScheduler."""
+    has = store.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scheduler_task_deps'"
+    ).fetchone()
+    if has is None:
+        with store.transaction(immediate=True) as conn:
+            for ddl in _TASK_DEPS_DDL:
+                conn.execute(ddl)
+
+
+def add_task_dependencies(store: BlackboardStore, deps: Iterable[tuple[str, str]]) -> None:
+    """Persist `(task_id, depends_on_task_id)` DAG edges idempotently."""
+    pairs = [(t, d) for t, d in deps if t and d and t != d]
+    if not pairs:
+        return
+    ensure_task_deps_table(store)
+    with store.transaction(immediate=True) as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO scheduler_task_deps (task_id, depends_on_task_id) VALUES (?, ?)",
+            pairs,
+        )
+
+
+def _downstream_callee_summaries(
+    store: BlackboardStore,
+    symbol_id: str,
+    skill_id: str,
+    *,
+    exclude_id: str | None = None,
+    closure_depth: int = 12,
+) -> list[MethodSummary]:
+    """Return valid summaries for `skill_id` strictly reachable downstream from `symbol_id`."""
+    valid = [
+        s for s in store.list_summaries(skill_id=skill_id, status="valid")
+        if s.id != exclude_id
+    ]
+    if not valid:
+        return []
+    fwd: dict[str, set[str]] = defaultdict(set)
+    for edge in store.list_edges():
+        if edge.kind in _CALL_EDGE_KINDS:
+            fwd[edge.src].add(edge.dst)
+    callees: set[str] = set()
+    visited: set[str] = {symbol_id}
+    queue: deque[tuple[str, int]] = deque([(symbol_id, 0)])
+    while queue:
+        cur, depth = queue.popleft()
+        if depth >= closure_depth:
+            continue
+        for nxt in fwd.get(cur, ()):
+            if nxt != symbol_id:
+                callees.add(nxt)
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append((nxt, depth + 1))
+    return [s for s in valid if s.symbol_id in callees]
 
 
 class SummaryValidationError(ValueError):
@@ -62,6 +135,9 @@ class DisputeResolution(BaseModel):
     new_summary_id: str | None = None
     invalidation: InvalidationReport | None = None
     reason: str = ""
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost: float = 0.0
 
 
 def _short_hash(*parts: str) -> str:
@@ -271,9 +347,11 @@ def save_method_summary(
     attempt_ref: str | None = None,
     *,
     src_root: Path | None = None,
+    run_dir: Path | None = None,
     summary_id: str | None = None,
     challenge_threshold: int = 10,
     citation_count: int | None = None,
+    closure_depth: int = 12,
 ) -> MethodSummary:
     """Validate summary evidence, persist `MethodSummary`, and auto-enqueue challenge if high-citation."""
     store.get_run(run_id)
@@ -290,6 +368,7 @@ def save_method_summary(
             run_id,
             EvidenceInput(**item.model_dump(mode="json")),
             in_scope_paths=in_scope,
+            run_dir=run_dir,
         )
         if isinstance(res, Rejection):
             raise SummaryValidationError(f"summary evidence [{item.key}] rejected ({res.code}): {res.reason}")
@@ -358,8 +437,9 @@ def save_method_summary(
     )
     if challenge_threshold > 0 and effective_citations >= challenge_threshold:
         dedup_key = f"challenge:summary:{summary.id}"
+        ch_task_id = f"T-chs-{_short_hash(dedup_key)}"
         store.enqueue_task(TaskRecord(
-            id=f"T-chs-{_short_hash(dedup_key)}",
+            id=ch_task_id,
             type=TaskType.challenge,
             symbol_id=summary.id,
             question=f"Blind-challenge high-citation summary {summary.id} ({symbol_id}, {effective_citations} uses)",
@@ -367,6 +447,38 @@ def save_method_summary(
             status=TaskStatus.pending,
             attempts_left=1,
         ))
+        # Block pending downstream analyze / upper summarize tasks until this high-citation summary
+        # passes blind challenge (deps are written while the producing summarize task is still running).
+        sum_dedup = f"summarize:{skill.id}:{symbol_id}"
+        sum_task_id = f"T-sum-{_short_hash(sum_dedup)}"
+        ensure_task_deps_table(store)
+        dep_edges: list[tuple[str, str]] = []
+        existing_dependents = [
+            r["task_id"]
+            for r in store.conn.execute(
+                "SELECT d.task_id FROM scheduler_task_deps d "
+                "JOIN tasks t ON t.id = d.task_id "
+                "WHERE d.depends_on_task_id = ? AND t.status = 'pending'",
+                (sum_task_id,),
+            ).fetchall()
+        ]
+        for dep_tid in existing_dependents:
+            dep_edges.append((dep_tid, ch_task_id))
+
+        pending_analyzes = [
+            t for t in store.list_tasks(status=TaskStatus.pending, type=TaskType.analyze)
+            if t.unit_id
+        ]
+        if pending_analyzes:
+            units_by_id = {u.id: u for u in store.list_units(skill_id=skill.id)}
+            relevant_tasks = [t for t in pending_analyzes if t.unit_id in units_by_id]
+            if relevant_tasks:
+                graph = build_closure_graph(store)
+                for t in relevant_tasks:
+                    unit = units_by_id[t.unit_id]  # type: ignore[index]
+                    if symbol_id in unit_closure_symbols(store, unit, closure_depth=closure_depth, graph=graph):
+                        dep_edges.append((t.id, ch_task_id))
+        add_task_dependencies(store, dep_edges)
 
     return summary
 
@@ -466,6 +578,7 @@ def invalidate_summary(
     force: bool = False,
     confirm_over: int = 20,
     events: ExploreEventRecorder | None = None,
+    enqueue_resummarize: bool = True,
 ) -> InvalidationReport:
     """Cascade-invalidate a summary, its upper summaries, dependent steps, and hypotheses.
 
@@ -501,18 +614,19 @@ def invalidate_summary(
     with store.transaction(immediate=True):
         for sid in affected_sums:
             store.update_summary_status(sid, "superseded")
-        resum_dedup = f"resummarize:{root_summary.skill_id}:{root_summary.symbol_id}:after:{summary_id}"
-        resum_tid = f"T-rsum-{_short_hash(resum_dedup)}"
-        if store.enqueue_task(TaskRecord(
-            id=resum_tid,
-            type=TaskType.summarize,
-            symbol_id=root_summary.symbol_id,
-            question=root_summary.skill_id,
-            dedup_key=resum_dedup,
-            status=TaskStatus.pending,
-            attempts_left=2,
-        )):
-            resummarized.append(resum_tid)
+        if enqueue_resummarize:
+            resum_dedup = f"resummarize:{root_summary.skill_id}:{root_summary.symbol_id}:after:{summary_id}"
+            resum_tid = f"T-rsum-{_short_hash(resum_dedup)}"
+            if store.enqueue_task(TaskRecord(
+                id=resum_tid,
+                type=TaskType.summarize,
+                symbol_id=root_summary.symbol_id,
+                question=root_summary.skill_id,
+                dedup_key=resum_dedup,
+                status=TaskStatus.pending,
+                attempts_left=2,
+            )):
+                resummarized.append(resum_tid)
         for uid, step_ids in steps_by_unit.items():
             store.revoke_step_answers(uid, step_ids)
         for hid in affected_hyps:
@@ -625,11 +739,25 @@ def restore_summary(
 
 # ---------------------------------------------------------------- dispute handling
 
-def _read_symbol_source(store: BlackboardStore, src_root: Path, symbol_id: str) -> str:
+def _read_symbol_source(
+    store: BlackboardStore,
+    src_root: Path,
+    symbol_id: str,
+    *,
+    run_dir: Path | None = None,
+) -> str:
     sym = store.get_symbol(symbol_id)
     if sym is None or not sym.path:
         return f"// symbol {symbol_id} source unavailable"
-    path = Path(src_root) / sym.path
+    try:
+        _, path = resolve_evidence_file(
+            Path(src_root),
+            sym.path,
+            run_dir=run_dir or (store.db_path.parent if getattr(store, "db_path", None) else None),
+            require_registered_decompiled=False,
+        )
+    except (PermissionError, ValueError):
+        return f"// file {sym.path} missing"
     if not path.is_file():
         return f"// file {sym.path} missing"
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -659,6 +787,9 @@ def handle_summary_dispute(
     force_invalidate: bool = False,
     confirm_over: int = 20,
     events: ExploreEventRecorder | None = None,
+    model: str = "",
+    closure_depth: int = 12,
+    attempt_ref: str | None = None,
 ) -> DisputeResolution:
     """Re-evaluate a disputed summary using verified dispute evidence; cascade-invalidate if changed."""
     store.get_run(run_id)
@@ -682,11 +813,11 @@ def handle_summary_dispute(
         )
 
     # 2. Run an independent re-summarize attempt with the dispute evidence attached
-    code_snippet = _read_symbol_source(store, src_root, old.symbol_id)
-    callees = [
-        s for s in summaries_by_id.values()
-        if s.status == "valid" and s.skill_id == skill.id and s.id != old.id
-    ]
+    eff_run_dir = broker.run.run_dir if broker else (store.db_path.parent if getattr(store, "db_path", None) else None)
+    code_snippet = _read_symbol_source(store, src_root, old.symbol_id, run_dir=eff_run_dir)
+    callees = _downstream_callee_summaries(
+        store, old.symbol_id, skill.id, exclude_id=old.id, closure_depth=closure_depth,
+    )
     prompt = build_summarize_prompt(skill, list(active_refs), code_snippet, callees)
     dispute_block = wrap_untrusted_code(
         f"针对摘要 {old.id} 的异议与已校验代码证据",
@@ -707,8 +838,8 @@ def handle_summary_dispute(
         role="summarize",
         system=prompt.system,
         user=f"{prompt.user}\n\n{dispute_block}",
-        model=getattr(adapter, "name", ""),
-        run_dir=broker.run.run_dir if broker else None,
+        model=model or getattr(adapter, "name", ""),
+        run_dir=eff_run_dir,
         attempt_token=attempt_token,
         context={"symbol_id": old.symbol_id, "skill_id": skill.id, "disputed_summary_id": old.id},
     )
@@ -727,9 +858,15 @@ def handle_summary_dispute(
             accepted=True,
             changed=False,
             reason="re-evaluation confirmed original summary conclusion",
+            tokens_in=resp.tokens_in,
+            tokens_out=resp.tokens_out,
+            cost=resp.cost,
         )
 
-    # 4. Conclusion changed: cascade-invalidate old summary, then save new summary
+    # 4. Conclusion changed: cascade-invalidate old summary, then save new summary.
+    # Pass enqueue_resummarize=False because we are immediately saving the revised replacement summary.
+    # If running inside a queued dispute task, block re-enqueued analyze tasks until the new summary commits.
+    dispute_task_id = attempt_ref.partition("#")[0] if (attempt_ref and "#" in attempt_ref) else ""
     inv = invalidate_summary(
         store,
         run_id,
@@ -739,6 +876,7 @@ def handle_summary_dispute(
         force=force_invalidate,
         confirm_over=confirm_over,
         events=events,
+        enqueue_resummarize=False,
     )
     if inv.needs_confirm:
         store.update_summary_status(old.id, "disputed")
@@ -749,15 +887,22 @@ def handle_summary_dispute(
             new_summary_id=None,
             invalidation=inv,
             reason=f"blast radius ({len(inv.affected_units)} units) exceeds confirm_over={confirm_over}; awaiting confirmation",
+            tokens_in=resp.tokens_in,
+            tokens_out=resp.tokens_out,
+            cost=resp.cost,
         )
+    if dispute_task_id and inv.reenqueued_tasks:
+        add_task_dependencies(store, [(tid, dispute_task_id) for tid in inv.reenqueued_tasks])
     new_summary = save_method_summary(
         store,
         run_id,
         old.symbol_id,
         skill,
         new_out,
-        attempt_ref=f"dispute:{old.id}",
+        attempt_ref=attempt_ref or f"dispute:{old.id}",
         src_root=src_root,
+        run_dir=eff_run_dir,
+        closure_depth=closure_depth,
     )
     return DisputeResolution(
         disputed_summary_id=old.id,
@@ -766,6 +911,9 @@ def handle_summary_dispute(
         new_summary_id=new_summary.id,
         invalidation=inv,
         reason="summary updated and dependents cascade-invalidated",
+        tokens_in=resp.tokens_in,
+        tokens_out=resp.tokens_out,
+        cost=resp.cost,
     )
 
 
@@ -779,16 +927,29 @@ def enqueue_hot_summary_tasks(
     hot_threshold: int = 3,
     closure_depth: int = 12,
 ) -> list[TaskRecord]:
-    """Enqueue `summarize` tasks in inverse topological order for every hot method across skills."""
+    """Enqueue `summarize` tasks in inverse topological order and record DAG dependencies."""
+    fwd: dict[str, set[str]] = defaultdict(set)
+    for edge in store.list_edges():
+        if edge.kind in _CALL_EDGE_KINDS:
+            fwd[edge.src].add(edge.dst)
+
     enqueued: list[TaskRecord] = []
+    dep_edges: list[tuple[str, str]] = []
     for skill in skills:
         ordered = find_hot_methods_topo(
             store, run_id, skill.id, hot_threshold=hot_threshold, closure_depth=closure_depth,
         )
+        if not ordered:
+            continue
+        hot_set = set(ordered)
+        rank = {sym: idx for idx, sym in enumerate(ordered)}
+        task_id_by_sym: dict[str, str] = {}
         for symbol_id in ordered:
             dedup_key = f"summarize:{skill.id}:{symbol_id}"
+            tid = f"T-sum-{_short_hash(dedup_key)}"
+            task_id_by_sym[symbol_id] = tid
             task = TaskRecord(
-                id=f"T-sum-{_short_hash(dedup_key)}",
+                id=tid,
                 type=TaskType.summarize,
                 symbol_id=symbol_id,
                 question=skill.id,
@@ -798,7 +959,89 @@ def enqueue_hot_summary_tasks(
             )
             if store.enqueue_task(task):
                 enqueued.append(task)
+
+        # Record acyclic caller -> callee dependencies strictly respecting the topological rank
+        # so mutual-recursion cycles broken by Kahn's algorithm can never deadlock the scheduler.
+        for caller in ordered:
+            caller_rank = rank[caller]
+            visited: set[str] = {caller}
+            queue: deque[tuple[str, int]] = deque([(caller, 0)])
+            while queue:
+                cur, depth = queue.popleft()
+                if depth >= closure_depth:
+                    continue
+                for nxt in fwd.get(cur, ()):
+                    if nxt in hot_set and nxt != caller and rank[nxt] < caller_rank:
+                        dep_edges.append((task_id_by_sym[caller], task_id_by_sym[nxt]))
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        queue.append((nxt, depth + 1))
+
+    add_task_dependencies(store, dep_edges)
     return enqueued
+
+
+def make_dispute_handler(
+    *,
+    priority: int = 100,
+):
+    """Build a non-blocking `BlackboardScheduler(dispute_handler=...)` callback.
+
+    Validates that the disputed summary exists and has verified code/config evidence, then enqueues
+    a high-priority `summarize` dispute task (`dispute:<summary_id>:<hash>`) so re-evaluation runs
+    with its own lease, worker slot, and token accounting outside the Analyze worker.
+    """
+    def handler(
+        store: BlackboardStore,
+        run_id: str,
+        unit: AuditUnit,
+        dispute: SummaryDispute,
+        ev_map: dict[str, str],
+    ) -> TaskRecord | None:
+        summaries_by_id = {s.id: s for s in store.list_summaries()}
+        old = summaries_by_id.get(dispute.summary)
+        if old is None or old.status != "valid":
+            return None
+        mapped_ids = [ev_map.get(k, k) for k in dispute.evidence]
+        verified_ev_ids = [
+            ev.id for ev in store.list_evidence(mapped_ids)
+            if ev.status == "verified" and ev.kind in ("code", "config")
+        ]
+        if not verified_ev_ids:
+            return None
+
+        payload = {
+            "summary_id": old.id,
+            "skill_id": old.skill_id or unit.skill_id,
+            "unit_id": unit.id,
+            "reason": dispute.reason,
+            "evidence_ids": verified_ev_ids,
+        }
+        dedup_key = f"dispute:{old.id}:{_short_hash(dispute.reason, *sorted(verified_ev_ids))}"
+        task = TaskRecord(
+            id=f"T-dsp-{_short_hash(dedup_key)}",
+            type=TaskType.summarize,
+            symbol_id=old.id,
+            question=json.dumps(payload, ensure_ascii=False),
+            dedup_key=dedup_key,
+            status=TaskStatus.pending,
+            attempts_left=1,
+        )
+        if store.enqueue_task(task):
+            has_prio = store.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scheduler_priorities'"
+            ).fetchone()
+            if has_prio is not None:
+                with store.transaction():
+                    store.conn.execute(
+                        "INSERT INTO scheduler_priorities (task_id, priority) VALUES (?, ?) "
+                        "ON CONFLICT (task_id) DO UPDATE SET priority = excluded.priority",
+                        (task.id, int(priority)),
+                    )
+            return task
+        return None
+
+    return handler
 
 
 def make_summary_handler(
@@ -806,8 +1049,10 @@ def make_summary_handler(
     *,
     challenge_threshold: int = 10,
     model: str = "",
+    closure_depth: int = 12,
+    confirm_over: int = 20,
 ):
-    """Build a T10 `BlackboardScheduler(summary_handler=...)` callback."""
+    """Build a T10 `BlackboardScheduler(summary_handler=...)` callback (supports queued disputes)."""
     def handler(
         *,
         store: BlackboardStore,
@@ -822,6 +1067,49 @@ def make_summary_handler(
         events: ExploreEventRecorder,
     ):
         assert task.symbol_id is not None
+        if task.dedup_key.startswith("dispute:"):
+            payload = json.loads(task.question or "{}")
+            summary_id = str(payload.get("summary_id") or task.symbol_id)
+            summaries_by_id = {s.id: s for s in store.list_summaries()}
+            old = summaries_by_id.get(summary_id)
+            if old is None or old.status != "valid":
+                return DisputeResolution(
+                    disputed_summary_id=summary_id,
+                    accepted=False,
+                    changed=False,
+                    reason="summary no longer valid; skipping queued dispute",
+                )
+            skill_id = str(payload.get("skill_id") or old.skill_id)
+            skill = skills[skill_id] if skill_id in skills else next(iter(skills.values()))
+            active_refs = [
+                rel
+                for c in store.list_conventions()
+                if c.status != "rejected"
+                for rel in c.active_refs
+                if rel in skill.references
+            ]
+            dispute = SummaryDispute(
+                summary=summary_id,
+                reason=str(payload.get("reason") or "disputed during analysis"),
+                evidence=list(payload.get("evidence_ids") or []),
+            )
+            return handle_summary_dispute(
+                store,
+                run_id,
+                dispute,
+                skill,
+                adapter,
+                src_root=src_root,
+                active_refs=list(dict.fromkeys(active_refs)),
+                broker=broker,
+                attempt_token=attempt_token,
+                confirm_over=confirm_over,
+                events=events,
+                model=model,
+                closure_depth=closure_depth,
+                attempt_ref=f"{task.id}#{attempt_no}",
+            )
+
         skill_id = task.question if task.question in skills else next(iter(skills))
         skill = skills[skill_id]
         active_refs = [
@@ -831,8 +1119,10 @@ def make_summary_handler(
             for rel in c.active_refs
             if rel in skill.references
         ]
-        code_snippet = _read_symbol_source(store, src_root, task.symbol_id)
-        callees = store.list_summaries(skill_id=skill.id, status="valid")
+        code_snippet = _read_symbol_source(store, src_root, task.symbol_id, run_dir=broker.run.run_dir)
+        callees = _downstream_callee_summaries(
+            store, task.symbol_id, skill.id, closure_depth=closure_depth,
+        )
         prompt = build_summarize_prompt(skill, list(dict.fromkeys(active_refs)), code_snippet, callees)
         req = AgentRequest(
             role="summarize",
@@ -854,7 +1144,9 @@ def make_summary_handler(
             out,
             attempt_ref=f"{task.id}#{attempt_no}",
             src_root=src_root,
+            run_dir=broker.run.run_dir,
             challenge_threshold=challenge_threshold,
+            closure_depth=closure_depth,
         )
         events.record_attempt_verified(
             stage="summarize",

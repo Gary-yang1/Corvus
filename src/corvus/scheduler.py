@@ -74,16 +74,19 @@ from .models import (
     UnitStatus,
 )
 from .planner import PlanEstimate, build_plan, record_usage_stats
-from .prefilter import generate_and_prefilter_units
+from .prefilter import ClosureGraph, build_closure_graph, generate_and_prefilter_units, unit_closure_symbols
 from .scoring import compute_hypothesis_score, compute_path_key, compute_root_key
 from .store import BlackboardStore
+from .summaries import add_task_dependencies
 from .tools.protocol import RunContext
 from .validator import (
     EvidenceInput,
     Rejection,
     VerifiedEvidence,
+    _is_config_or_dep_file,
     build_relevance_context,
     derive_unit_status,
+    validate_step_answer,
     verify_evidence,
 )
 
@@ -112,6 +115,17 @@ _SCHEDULER_TABLES = (
         task_id TEXT PRIMARY KEY,
         priority INTEGER NOT NULL DEFAULT 0
     )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS scheduler_task_deps (
+        task_id TEXT NOT NULL,
+        depends_on_task_id TEXT NOT NULL,
+        PRIMARY KEY (task_id, depends_on_task_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_scheduler_task_deps_dep
+    ON scheduler_task_deps(depends_on_task_id)
     """,
 )
 
@@ -269,6 +283,8 @@ class BlackboardScheduler:
         self._broker_adapters = list({id(a): a for a, _ in broker._operations.values()}.values())
         self._prev_rejections: dict[str, str] = {}
         self._rejection_lock = threading.Lock()
+        self._closure_graph: ClosureGraph | None = None
+        self._closure_lock = threading.Lock()
         self.last_recon_summary: ReconRunSummary | None = None
 
         store.get_run(self.run_id)
@@ -314,6 +330,7 @@ class BlackboardScheduler:
             adapters=self._broker_adapters,
             allowed_operations=allowed,
             max_calls=self.broker.max_calls,
+            max_tool_seconds=self.broker.max_tool_seconds,
         )
 
     def _in_scope_paths(self, conn_store: BlackboardStore) -> set[str] | None:
@@ -342,6 +359,10 @@ class BlackboardScheduler:
         run = conn_store.get_run(self.run_id)
         return int(self.config.budget.get("max_tokens", run.budget.get("max_tokens", 0)) or 0)
 
+    def _budget_max_hours(self, conn_store: BlackboardStore) -> float:
+        run = conn_store.get_run(self.run_id)
+        return float(self.config.budget.get("max_hours", run.budget.get("max_hours", 0)) or 0)
+
     def _set_task_priority(self, conn_store: BlackboardStore, task_id: str, priority: int) -> None:
         with conn_store.transaction():
             conn_store.conn.execute(
@@ -357,6 +378,76 @@ class BlackboardScheduler:
         logical_round = sum(1 for a in attempts if a.status == "running") + 1
         return next_db, logical_round
 
+    def _get_closure_graph(self, conn_store: BlackboardStore) -> ClosureGraph:
+        with self._closure_lock:
+            if self._closure_graph is None:
+                self._closure_graph = build_closure_graph(conn_store)
+            return self._closure_graph
+
+    def _invalidate_closure_graph(self) -> None:
+        with self._closure_lock:
+            self._closure_graph = None
+
+    def _unit_closure_symbols(
+        self,
+        conn_store: BlackboardStore,
+        unit: AuditUnit,
+        target: TargetSymbol | None = None,
+    ) -> set[str]:
+        graph = self._get_closure_graph(conn_store)
+        closure = set(unit_closure_symbols(
+            conn_store, unit, self.config.prefilter.closure_depth, graph=graph,
+        ))
+        if target is not None and target.symbol_id:
+            closure.add(target.symbol_id)
+        for key in ("chain", "sinks", "entries", "symbols"):
+            val = unit.prefilter.get(key)
+            if isinstance(val, list):
+                closure.update(x for x in val if isinstance(x, str))
+        for key in ("entry_symbol", "sink_symbol", "sink_caller"):
+            val = unit.prefilter.get(key)
+            if isinstance(val, str) and val:
+                closure.add(val)
+        return closure
+
+    def _filter_shared_facts_for_unit(
+        self,
+        conn_store: BlackboardStore,
+        shared_facts: list[SharedFact],
+        unit: AuditUnit,
+        target: TargetSymbol | None,
+        closure: set[str],
+    ) -> list[SharedFact]:
+        if not shared_facts:
+            return []
+        closure_owners = {
+            sid.removeprefix("java:").partition("#")[0]
+            for sid in closure
+            if sid
+        }
+        unit_paths = {p.replace("\\", "/").lstrip("./") for p in unit.dep_files if p}
+        if target is not None:
+            sym = conn_store.get_symbol(target.symbol_id)
+            if sym and sym.path:
+                unit_paths.add(sym.path.replace("\\", "/").lstrip("./"))
+        filtered: list[SharedFact] = []
+        for sf in shared_facts:
+            scope = (sf.scope_symbol_or_path or "").strip()
+            if not scope or scope in ("*", "global", "project", "app"):
+                filtered.append(sf)
+                continue
+            if scope in closure or f"java:{scope}" in closure:
+                filtered.append(sf)
+                continue
+            owner = scope.removeprefix("java:").partition("#")[0]
+            if owner and owner in closure_owners:
+                filtered.append(sf)
+                continue
+            norm_path = scope.replace("\\", "/").lstrip("./")
+            if norm_path in unit_paths or _is_config_or_dep_file(norm_path):
+                filtered.append(sf)
+        return filtered
+
     def _claim_next_task(
         self,
         conn_store: BlackboardStore,
@@ -364,23 +455,32 @@ class BlackboardScheduler:
         *,
         role_override: str | None = None,
     ) -> tuple[TaskRecord, int, int, str] | None:
-        """Atomically claim the highest-priority pending task and open a leased `running` attempt."""
+        """Atomically claim the highest-priority ready pending task and open a leased `running` attempt."""
         placeholders = ",".join("?" * len(allowed_types))
         type_vals = [str(t) for t in allowed_types]
         sql = f"""
             SELECT t.id
             FROM tasks t
             LEFT JOIN scheduler_priorities p ON p.task_id = t.id
-            WHERE t.status = 'pending' AND t.type IN ({placeholders})
+            WHERE t.status = 'pending'
+              AND t.type IN ({placeholders})
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM scheduler_task_deps d
+                  JOIN tasks dep ON dep.id = d.depends_on_task_id
+                  WHERE d.task_id = t.id
+                    AND dep.status IN ('pending', 'running')
+              )
             ORDER BY
-                CASE t.type
-                    WHEN 'recon' THEN 0
-                    WHEN 'rank' THEN 1
-                    WHEN 'summarize' THEN 2
-                    WHEN 'followup' THEN 3
-                    WHEN 'analyze' THEN 4
-                    WHEN 'challenge' THEN 5
-                    WHEN 'verify' THEN 6
+                CASE
+                    WHEN t.type = 'recon' THEN 0
+                    WHEN t.type = 'rank' THEN 1
+                    WHEN t.type = 'summarize' THEN 2
+                    WHEN t.type = 'challenge' AND t.dedup_key LIKE 'challenge:summary:%' THEN 3
+                    WHEN t.type = 'followup' THEN 4
+                    WHEN t.type = 'analyze' THEN 5
+                    WHEN t.type = 'challenge' THEN 6
+                    WHEN t.type = 'verify' THEN 7
                     ELSE 9
                 END ASC,
                 COALESCE(p.priority, 0) DESC,
@@ -796,6 +896,7 @@ class BlackboardScheduler:
                         self.src_root, self.store, self.run_id,
                         EvidenceInput(**item.model_dump(mode="json")),
                         in_scope_paths=in_scope,
+                        run_dir=self.run_dir,
                     )
                     if isinstance(vr, VerifiedEvidence):
                         ev_id = f"ev:recon_audit:{item.key}"
@@ -819,6 +920,7 @@ class BlackboardScheduler:
                 if audit_needs_reindex and self.src_root.is_dir():
                     _emit(f"Phase 3/3 · 应用 {clean_extra.total_rules()} 条补充规则重索引...")
                     build_index(self.store, self.run_id, self.src_root, extra_rules=merged_rules)
+                    self._invalidate_closure_graph()
                     reindexed = True
 
                 added_targets, rejected_targets = self._persist_extra_targets(
@@ -939,6 +1041,7 @@ class BlackboardScheduler:
                         self.src_root, self.store, self.run_id,
                         EvidenceInput(**item.model_dump(mode="json")),
                         in_scope_paths=in_scope,
+                        run_dir=self.run_dir,
                     )
                     if isinstance(vr, VerifiedEvidence):
                         ev_id = f"ev:recon:{item.key}"
@@ -1048,6 +1151,7 @@ class BlackboardScheduler:
         if needs_reindex and self.src_root.is_dir():
             _emit(f"Phase 2/3 · 应用 {clean_rules.total_rules()} 条规则重索引全库...")
             build_index(self.store, self.run_id, self.src_root, extra_rules=merged_rules)
+            self._invalidate_closure_graph()
             reindexed = True
 
         if reindexed or clean_rules.fallback_keywords or phase1_added_targets:
@@ -1160,6 +1264,7 @@ class BlackboardScheduler:
                 unit_id=unit.id,
                 in_scope_paths=in_scope,
                 relevance_ctx=rel_ctx,
+                run_dir=self.run_dir,
             )
             if isinstance(res, Rejection):
                 rejected.append((item, res))
@@ -1387,8 +1492,13 @@ class BlackboardScheduler:
             prev_rej = self._prev_rejections.get(task.id)
 
         conventions = w_store.list_conventions()
-        path_summaries = w_store.list_summaries(skill_id=skill.id, status="valid")
-        shared_facts = [f for f in w_store.list_shared_facts(skill_id=skill.id) if f.status == "valid"]
+        unit_closure = self._unit_closure_symbols(w_store, unit, target)
+        path_summaries = [
+            s for s in w_store.list_summaries(skill_id=skill.id, status="valid")
+            if s.symbol_id in unit_closure
+        ]
+        all_shared_facts = [f for f in w_store.list_shared_facts(skill_id=skill.id) if f.status == "valid"]
+        shared_facts = self._filter_shared_facts_for_unit(w_store, all_shared_facts, unit, target, unit_closure)
         active_refs = self._active_refs_for_skill(w_store, skill)
         prompt = build_analyze_prompt(
             skill, active_refs, unit, conventions, path_summaries, shared_facts,
@@ -1509,97 +1619,13 @@ class BlackboardScheduler:
                     self.dispute_handler(w_store, self.run_id, unit, dispute, ev_map)
 
             # Enqueue deduplicated followups bounded by skill.max_followup_depth
-            next_depth = task.depth + 1
-            if next_depth <= skill.max_followup_depth:
-                for fq in out.followups:
-                    dedup_key = f"followup:{unit.id}:{fq.type}:{fq.target_symbol}"
-                    fid = f"T-fu-{_short_hash(dedup_key)}"
-                    w_store.enqueue_task(TaskRecord(
-                        id=fid,
-                        type=TaskType.followup,
-                        unit_id=unit.id,
-                        symbol_id=fq.target_symbol,
-                        parent_id=task.id,
-                        depth=next_depth,
-                        question=fq.question,
-                        dedup_key=dedup_key,
-                        status=TaskStatus.pending,
-                        attempts_left=2,
-                    ))
+            self._enqueue_followups(w_store, unit, skill, task, out.followups)
 
             # Persist hypotheses with deterministic path_key, root_key, and score
-            target_symbol = target.symbol_id if target else unit.target_id
-            has_unit_gap = bool(inserted_gaps or w_store.list_gaps(unit_id=unit.id))
-            summaries_by_id = {s.id: s for s in w_store.list_summaries()}
-
-            for hyp_out in out.hypotheses:
-                path_key = compute_path_key(skill.id, target_symbol, hyp_out.chain, hyp_out.sink)
-                root_key = compute_root_key(skill.id, hyp_out.sink, hyp_out.missing_control)
-                hyp_id = f"H-{_short_hash(unit.id, path_key, root_key)}"
-
-                linked_ids: list[tuple[str, Stance]] = []
-                linked_evs: list[EvidenceRecord] = []
-                for ref_key, stance in hyp_out.stances.items():
-                    if ref_key in ev_map:
-                        eid = ev_map[ref_key]
-                        linked_ids.append((eid, Stance(stance)))
-                        linked_evs.append(ev_records[eid])
-                    elif ref_key in summaries_by_id:
-                        w_store.add_summary_use(SummaryUse(summary_id=ref_key, unit_id=unit.id, hyp_id=hyp_id))
-                        for eid in summaries_by_id[ref_key].evidence_ids:
-                            found = w_store.list_evidence([eid])
-                            if found:
-                                linked_ids.append((eid, Stance(stance)))
-                                linked_evs.append(found[0])
-                if not linked_evs:
-                    linked_evs = list(ev_records.values())
-
-                initial_status = HypStatus.pending_challenge if self.challenge_handler else HypStatus.pending_review
-                hyp_rec = HypothesisRecord(
-                    id=hyp_id,
-                    unit_id=unit.id,
-                    path_key=path_key,
-                    root_key=root_key,
-                    claim=hyp_out.claim,
-                    missing_control=hyp_out.missing_control,
-                    agent_confidence=_CONFIDENCE_MAP.get(hyp_out.confidence, 0.6),
-                    score=0.0,
-                    status=initial_status,
-                )
-                hyp_rec.score = compute_hypothesis_score(hyp_rec, linked_evs, has_gap=has_unit_gap)
-                w_store.upsert_hypothesis(hyp_rec)
-                seen_links: set[str] = set()
-                for eid, stance in linked_ids:
-                    if eid not in seen_links:
-                        seen_links.add(eid)
-                        w_store.link_hyp_evidence(HypEvidenceLink(hyp_id=hyp_id, evidence_id=eid, stance=stance))
-
-                if self.challenge_handler:
-                    ch_dedup = f"challenge:hypothesis:{hyp_id}"
-                    w_store.enqueue_task(TaskRecord(
-                        id=f"T-ch-{_short_hash(ch_dedup)}",
-                        type=TaskType.challenge,
-                        unit_id=unit.id,
-                        symbol_id=hyp_id,
-                        parent_id=task.id,
-                        depth=0,
-                        question=hyp_out.claim,
-                        dedup_key=ch_dedup,
-                        status=TaskStatus.pending,
-                        attempts_left=1,
-                    ))
-
-                self.events.record_vuln_locked(
-                    hyp_id=hyp_id,
-                    stage="analyze",
-                    agent_role=role,
-                    task_id=task.id,
-                    attempt_no=logical_no,
-                    skill_id=skill.id,
-                    src_symbol=src_sym,
-                    dst_symbol=hyp_out.sink or dst_sym,
-                    store=w_store,
-                )
+            self._persist_hypotheses_and_rescore(
+                w_store, unit, skill, target, task, logical_no, role,
+                out.hypotheses, ev_map, ev_records, src_sym, dst_sym,
+            )
 
             self.events.record_attempt_verified(
                 stage="analyze",
@@ -1738,16 +1764,28 @@ class BlackboardScheduler:
 
         if existing_receipt is None:
             ev_map: dict[str, str] = {}
+            ev_records: dict[str, EvidenceRecord] = {}
             any_relocated = False
             for item, vr in verified_items:
                 ev_id = f"ev:{unit.id}:{_short_hash(task.id, str(db_no), item.key)}"
-                w_store.insert_evidence(vr.to_evidence_record(ev_id, producer=role, attempt_ref=attempt_ref))
+                rec = vr.to_evidence_record(ev_id, producer=role, attempt_ref=attempt_ref)
+                w_store.insert_evidence(rec)
                 ev_map[item.key] = ev_id
+                ev_records[ev_id] = rec
                 any_relocated = any_relocated or vr.relocated
 
             self._persist_steps_and_gaps(
                 w_store, unit, task, logical_no, attempt_ref,
                 out.steps, out.gaps, ev_map, src_sym, dst_sym,
+            )
+            self._resolve_answered_step_gaps(
+                w_store, unit, skill, list(out.steps.keys()), attempt_ref,
+            )
+            self._enqueue_followups(w_store, unit, skill, task, out.followups)
+            self._persist_hypotheses_and_rescore(
+                w_store, unit, skill, target, task, logical_no, role,
+                out.hypotheses, ev_map, ev_records, src_sym, dst_sym,
+                rescore_existing=True,
             )
             self.events.record_attempt_verified(
                 stage="followup",
@@ -1846,6 +1884,189 @@ class BlackboardScheduler:
 
     # ---------------------------------------------------------------- main run loop
 
+    def _enqueue_followups(
+        self,
+        w_store: BlackboardStore,
+        unit: AuditUnit,
+        skill: SkillSpec,
+        parent_task: TaskRecord,
+        followups: list[Any],
+    ) -> list[str]:
+        next_depth = parent_task.depth + 1
+        if next_depth > skill.max_followup_depth or not followups:
+            return []
+        enqueued: list[str] = []
+        for fq in followups:
+            dedup_key = f"followup:{unit.id}:{fq.type}:{fq.target_symbol}"
+            fid = f"T-fu-{_short_hash(dedup_key)}"
+            if w_store.enqueue_task(TaskRecord(
+                id=fid,
+                type=TaskType.followup,
+                unit_id=unit.id,
+                symbol_id=fq.target_symbol,
+                parent_id=parent_task.id,
+                depth=next_depth,
+                question=fq.question,
+                dedup_key=dedup_key,
+                status=TaskStatus.pending,
+                attempts_left=2,
+            )):
+                enqueued.append(fid)
+        return enqueued
+
+    def _resolve_answered_step_gaps(
+        self,
+        w_store: BlackboardStore,
+        unit: AuditUnit,
+        skill: SkillSpec,
+        answered_step_ids: list[str],
+        attempt_ref: str,
+    ) -> list[str]:
+        """Auto-resolve open step-scoped Gaps when a followup supplies a validated answer without a gap."""
+        if not answered_step_ids:
+            return []
+        open_gaps = w_store.list_gaps(unit_id=unit.id)
+        if not open_gaps:
+            return []
+        answers = {a.step_id: a for a in w_store.list_step_answers(unit.id, include_revoked=False)}
+        steps_by_id = {s.id: s for s in skill.required_steps}
+        resolved_ids: list[str] = []
+        now_iso = _iso(_utc_now())
+        for step_id in answered_step_ids:
+            step_spec = steps_by_id.get(step_id)
+            ans = answers.get(step_id)
+            if step_spec is None or ans is None or ans.gap_id:
+                continue
+            check = validate_step_answer(w_store, self.run_id, step_spec, ans, skill.id)
+            if not check.satisfied:
+                continue
+            for gap in open_gaps:
+                if gap.step_id == step_id:
+                    w_store.resolve_gap(
+                        gap.id,
+                        resolved_by=f"followup:{attempt_ref}",
+                        reason=f"step '{step_id}' satisfied by followup {attempt_ref}",
+                        resolved_at=now_iso,
+                    )
+                    resolved_ids.append(gap.id)
+        return resolved_ids
+
+    def _persist_hypotheses_and_rescore(
+        self,
+        w_store: BlackboardStore,
+        unit: AuditUnit,
+        skill: SkillSpec,
+        target: TargetSymbol | None,
+        task: TaskRecord,
+        logical_no: int,
+        role: str,
+        hypotheses_out: list[Any],
+        ev_map: dict[str, str],
+        ev_records: dict[str, EvidenceRecord],
+        src_sym: str | None,
+        dst_sym: str | None,
+        *,
+        rescore_existing: bool = False,
+    ) -> None:
+        target_symbol = target.symbol_id if target else unit.target_id
+        has_unit_gap = bool(w_store.list_gaps(unit_id=unit.id))
+        summaries_by_id = {s.id: s for s in w_store.list_summaries()}
+        created_or_updated_ids: set[str] = set()
+
+        for hyp_out in hypotheses_out:
+            path_key = compute_path_key(skill.id, target_symbol, hyp_out.chain, hyp_out.sink)
+            root_key = compute_root_key(skill.id, hyp_out.sink, hyp_out.missing_control)
+            hyp_id = f"H-{_short_hash(unit.id, path_key, root_key)}"
+            created_or_updated_ids.add(hyp_id)
+
+            linked_ids: list[tuple[str, Stance]] = []
+            linked_evs: list[EvidenceRecord] = []
+            for ref_key, stance in hyp_out.stances.items():
+                if ref_key in ev_map:
+                    eid = ev_map[ref_key]
+                    linked_ids.append((eid, Stance(stance)))
+                    linked_evs.append(ev_records[eid])
+                elif ref_key in summaries_by_id:
+                    w_store.add_summary_use(SummaryUse(summary_id=ref_key, unit_id=unit.id, hyp_id=hyp_id))
+                    for eid in summaries_by_id[ref_key].evidence_ids:
+                        found = w_store.list_evidence([eid])
+                        if found:
+                            linked_ids.append((eid, Stance(stance)))
+                            linked_evs.append(found[0])
+            if not linked_evs:
+                linked_evs = list(ev_records.values())
+
+            initial_status = HypStatus.pending_challenge if self.challenge_handler else HypStatus.pending_review
+            hyp_rec = HypothesisRecord(
+                id=hyp_id,
+                unit_id=unit.id,
+                path_key=path_key,
+                root_key=root_key,
+                claim=hyp_out.claim,
+                missing_control=hyp_out.missing_control,
+                agent_confidence=_CONFIDENCE_MAP.get(hyp_out.confidence, 0.6),
+                score=0.0,
+                status=initial_status,
+            )
+            hyp_rec.score = compute_hypothesis_score(hyp_rec, linked_evs, has_gap=has_unit_gap)
+            w_store.upsert_hypothesis(hyp_rec)
+            seen_links: set[str] = set()
+            for eid, stance in linked_ids:
+                if eid not in seen_links:
+                    seen_links.add(eid)
+                    w_store.link_hyp_evidence(HypEvidenceLink(hyp_id=hyp_id, evidence_id=eid, stance=stance))
+
+            if self.challenge_handler:
+                ch_dedup = f"challenge:hypothesis:{hyp_id}"
+                w_store.enqueue_task(TaskRecord(
+                    id=f"T-ch-{_short_hash(ch_dedup)}",
+                    type=TaskType.challenge,
+                    unit_id=unit.id,
+                    symbol_id=hyp_id,
+                    parent_id=task.id,
+                    depth=0,
+                    question=hyp_out.claim,
+                    dedup_key=ch_dedup,
+                    status=TaskStatus.pending,
+                    attempts_left=1,
+                ))
+
+            self.events.record_vuln_locked(
+                hyp_id=hyp_id,
+                stage=str(task.type),
+                agent_role=role,
+                task_id=task.id,
+                attempt_no=logical_no,
+                skill_id=skill.id,
+                src_symbol=src_sym,
+                dst_symbol=hyp_out.sink or dst_sym,
+                store=w_store,
+            )
+
+        if rescore_existing:
+            existing_hyps = [
+                h for h in w_store.list_hypotheses(unit_id=unit.id)
+                if h.status != HypStatus.stale and h.id not in created_or_updated_ids
+            ]
+            for hyp in existing_hyps:
+                existing_links = w_store.list_hyp_evidence(hyp.id)
+                linked_ev_ids = {lnk.evidence_id for lnk in existing_links}
+                for eid in ev_records:
+                    if eid not in linked_ev_ids:
+                        w_store.link_hyp_evidence(HypEvidenceLink(hyp_id=hyp.id, evidence_id=eid, stance=Stance.context))
+                        linked_ev_ids.add(eid)
+                all_linked_evs = w_store.list_evidence(list(linked_ev_ids)) if linked_ev_ids else []
+                ch_list = w_store.list_challenges(target_id=hyp.id)
+                latest_ch = ch_list[-1] if ch_list else None
+                has_hyp_gap = bool(w_store.list_gaps(hyp_id=hyp.id))
+                new_score = compute_hypothesis_score(
+                    hyp,
+                    all_linked_evs,
+                    challenge=latest_ch,
+                    has_gap=(has_unit_gap or has_hyp_gap),
+                )
+                w_store.update_hypothesis(hyp.id, score=new_score)
+
     def _enqueue_unit_analyze_tasks(self) -> None:
         for unit in self.store.list_units():
             if not unit.applicable or unit.status != UnitStatus.pending:
@@ -1866,6 +2087,61 @@ class BlackboardScheduler:
                 prio = int(unit.prefilter.get("priority", 1))
                 self._set_task_priority(self.store, tid, prio)
 
+    def _sync_task_dependencies(self) -> None:
+        """Bind pending analyze tasks to active hot-method summarize / summary-challenge tasks in their closure."""
+        active_tasks = [
+            t for t in self.store.list_tasks()
+            if t.status in (TaskStatus.pending, TaskStatus.running)
+        ]
+        sum_task_by_key: dict[tuple[str, str], str] = {}
+        ch_sum_task_by_key: dict[tuple[str, str], str] = {}
+        summaries_by_id: dict[str, Any] | None = None
+
+        for t in active_tasks:
+            if t.type == TaskType.summarize and t.symbol_id:
+                skill_id = t.question if (t.question and t.question in self.skills) else ""
+                if not skill_id and t.dedup_key.startswith("summarize:"):
+                    parts = t.dedup_key.split(":", 2)
+                    if len(parts) == 3:
+                        skill_id = parts[1]
+                if skill_id:
+                    sum_task_by_key[(skill_id, t.symbol_id)] = t.id
+            elif t.type == TaskType.challenge and t.dedup_key.startswith("challenge:summary:") and t.symbol_id:
+                if summaries_by_id is None:
+                    summaries_by_id = {s.id: s for s in self.store.list_summaries()}
+                summary = summaries_by_id.get(t.symbol_id)
+                if summary is not None:
+                    ch_sum_task_by_key[(summary.skill_id, summary.symbol_id)] = t.id
+
+        if not sum_task_by_key and not ch_sum_task_by_key:
+            return
+
+        pending_analyzes = [
+            t for t in active_tasks
+            if t.type == TaskType.analyze and t.status == TaskStatus.pending and t.unit_id
+        ]
+        if not pending_analyzes:
+            return
+
+        units_by_id = {u.id: u for u in self.store.list_units()}
+        targets_by_id = {t.id: t for t in self.store.list_targets()}
+        dep_edges: list[tuple[str, str]] = []
+        for task in pending_analyzes:
+            unit = units_by_id.get(task.unit_id or "")
+            if unit is None:
+                continue
+            closure = self._unit_closure_symbols(self.store, unit, targets_by_id.get(unit.target_id))
+            for sym in closure:
+                key = (unit.skill_id, sym)
+                sum_tid = sum_task_by_key.get(key)
+                if sum_tid:
+                    dep_edges.append((task.id, sum_tid))
+                ch_tid = ch_sum_task_by_key.get(key)
+                if ch_tid:
+                    dep_edges.append((task.id, ch_tid))
+
+        add_task_dependencies(self.store, dep_edges)
+
     def _cancel_remaining_for_budget(self, reason: str) -> None:
         for task in self.store.list_tasks(status=TaskStatus.pending):
             self.store.update_task_status(task.id, TaskStatus.cancelled)
@@ -1878,6 +2154,9 @@ class BlackboardScheduler:
         recovered = self.recover_stale_attempts()
         self.check_gate(accept_plan=accept_plan)
         self.store.update_run_status(self.run_id, RunStatus.running)
+
+        self._invalidate_closure_graph()
+        self._get_closure_graph(self.store)
 
         # Optional pre-run ranker hook (T11): sets priority scores without excluding any unit
         if self.ranker_handler is not None:
@@ -1895,9 +2174,12 @@ class BlackboardScheduler:
                     self._set_task_priority(self.store, task.id, int(scores[task.unit_id]))
         else:
             self._enqueue_unit_analyze_tasks()
+        self._sync_task_dependencies()
 
         max_workers = max(1, int(self.config.concurrency.get("agents", 2)))
         max_tokens = self._budget_max_tokens(self.store)
+        max_hours = self._budget_max_hours(self.store)
+        started_monotonic = time.monotonic()
         budget_wind_down = False
         budget_exhausted = False
 
@@ -1911,18 +2193,23 @@ class BlackboardScheduler:
                     f.result()
 
                 used = self._used_tokens(self.store)
-                ratio = (used / max_tokens) if max_tokens > 0 else 0.0
-                if max_tokens > 0 and ratio >= 1.0:
+                elapsed_hours = (time.monotonic() - started_monotonic) / 3600.0
+                token_ratio = (used / max_tokens) if max_tokens > 0 else 0.0
+                hour_ratio = (elapsed_hours / max_hours) if max_hours > 0 else 0.0
+                ratio = max(token_ratio, hour_ratio)
+                if ratio >= 1.0:
                     budget_exhausted = True
-                    self._cancel_remaining_for_budget(
-                        f"budget 100% exhausted ({used:,}/{max_tokens:,} tokens)"
-                    )
+                    if hour_ratio >= 1.0 and hour_ratio >= token_ratio:
+                        reason = f"time budget 100% exhausted ({elapsed_hours:.3f}/{max_hours:.3f} hours)"
+                    else:
+                        reason = f"budget 100% exhausted ({used:,}/{max_tokens:,} tokens)"
+                    self._cancel_remaining_for_budget(reason)
                     if not in_flight:
                         break
                     wait(in_flight, return_when=FIRST_COMPLETED)
                     continue
 
-                if max_tokens > 0 and ratio >= 0.8:
+                if ratio >= 0.8:
                     budget_wind_down = True
                     allowed = _CLOSING_TASK_TYPES
                 else:
@@ -1938,14 +2225,26 @@ class BlackboardScheduler:
                     dispatched = True
 
                 if in_flight:
-                    wait(in_flight, return_when=FIRST_COMPLETED)
+                    wait_timeout = None
+                    if max_hours > 0:
+                        rem_s = max(0.05, max_hours * 3600.0 - (time.monotonic() - started_monotonic))
+                        wait_timeout = min(rem_s, 1.0)
+                    wait(in_flight, return_when=FIRST_COMPLETED, timeout=wait_timeout)
                     continue
 
                 if not dispatched:
                     if budget_wind_down:
-                        self._cancel_remaining_for_budget(
-                            f"budget >= 80% wind-down ({used:,}/{max_tokens:,} tokens); skipped new analysis units"
-                        )
+                        if hour_ratio >= 0.8 and hour_ratio >= token_ratio:
+                            wd_reason = (
+                                f"time budget >= 80% wind-down ({elapsed_hours:.3f}/{max_hours:.3f} hours); "
+                                "skipped new analysis units"
+                            )
+                        else:
+                            wd_reason = (
+                                f"budget >= 80% wind-down ({used:,}/{max_tokens:,} tokens); "
+                                "skipped new analysis units"
+                            )
+                        self._cancel_remaining_for_budget(wd_reason)
                     break
 
         # Finalize any unit whose tasks finished

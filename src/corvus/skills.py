@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from importlib import resources
 import re
 from pathlib import Path
 
@@ -11,6 +12,21 @@ import yaml
 from .models import ReferenceDoc, SkillSpec
 
 ROLE_SECTIONS = ("recon", "analyze", "summarize", "challenge", "verify")
+
+
+def builtin_skills_dir() -> Path:
+    """Resolve the built-in skills directory for both source checkouts and installed wheels."""
+    repo_skills = Path(__file__).resolve().parents[2] / "skills"
+    if repo_skills.is_dir() and any(repo_skills.glob("*/SKILL.md")):
+        return repo_skills
+    try:
+        packaged = resources.files("corvus").joinpath("_builtin_skills")
+        pkg_path = Path(str(packaged))
+        if pkg_path.is_dir() and any(pkg_path.glob("*/SKILL.md")):
+            return pkg_path
+    except Exception:
+        pass
+    return repo_skills
 
 _FRONTMATTER = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)(.*)\Z", re.S)
 _H2 = re.compile(r"^##(?!#)[ \t]+(.+?)[ \t]*$", re.M)

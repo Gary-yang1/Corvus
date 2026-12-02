@@ -339,3 +339,33 @@ def test_config_skills_cleanly_prune_when_absent(tmp_path: Path):
 
     assert len(units) == 2
     assert all(not u.applicable and u.status == m.UnitStatus.not_applicable for u in units)
+
+
+def test_builtin_skills_query_categories_match_indexers():
+    """Ensure every q.sinks / q.filters / q.entries literal in built-in SKILL.md matches known indexer enums."""
+    import re
+    from corvus.indexer import config_dep_index, java_index
+
+    known_sinks = set(java_index._SINKS.values()) | {"hardcoded_secret", "sqli_dynamic_concat"}
+    known_filters = set(config_dep_index._CONTROLS.values())
+    known_entries = {
+        "http", "http_spring", "http_jaxrs", "servlet", "rpc", "grpc", "dubbo",
+        "mq", "scheduled", "websocket", "netty", "graphql", "struts", "struts2",
+    }
+
+    pattern = re.compile(r'q\.(sinks|filters|entries)\(\s*["\']([^"\']+)["\']\s*\)')
+    checked = 0
+    for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")):
+        text = skill_md.read_text(encoding="utf-8")
+        for op, arg in pattern.findall(text):
+            checked += 1
+            if op == "sinks":
+                assert arg in known_sinks, f"{skill_md}: unknown q.sinks({arg!r}) (known: {sorted(known_sinks)})"
+            elif op == "filters":
+                assert arg in known_filters, f"{skill_md}: unknown q.filters({arg!r})"
+            elif op == "entries":
+                assert arg in known_entries, f"{skill_md}: unknown q.entries({arg!r})"
+    assert checked >= 15
+    cmd_text = (SKILLS_DIR / "cmd-injection" / "SKILL.md").read_text(encoding="utf-8")
+    assert 'q.sinks("cmd_injection")' in cmd_text
+    assert 'q.sinks("EXEC")' not in cmd_text

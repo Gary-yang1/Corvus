@@ -39,10 +39,11 @@ from .agents.base import compact_single_line, effective_cli_model, format_tool_c
 from .config import (ArtifactConfig, CorvusConfig, apply_jdk_choice, default_config, detect_jdk_version,
                      discover_local_jdks, load_config, normalize_jdk_home, resolve_jdk, save_config)
 from .models import AuditRun, Convention, Project, RunStatus, UnitStatus
+from .skills import builtin_skills_dir
 from .store import BlackboardStore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-BUILTIN_SKILLS = PROJECT_ROOT / "skills"
+BUILTIN_SKILLS = builtin_skills_dir()
 FIXTURES = PROJECT_ROOT / "fixtures"
 DEFAULT_WORKSPACE = Path(".corvus")
 
@@ -123,10 +124,16 @@ class Workspace:
     def broker(self, store: BlackboardStore | None = None):
         from .mcp_broker import ToolBroker, default_adapters
         from .tools import RunContext
-        max_calls = int(self.config.tools.get("per_attempt", {}).get("max_calls", 60))
+        per_attempt = self.config.tools.get("per_attempt", {})
+        max_calls = int(per_attempt.get("max_calls", 60))
+        max_tool_seconds = float(per_attempt.get("max_tool_seconds", 300))
         db = store or self.store
-        return ToolBroker(RunContext(db, self.run_id, self.src, self.run_dir),
-                          adapters=default_adapters(self.config, store=db), max_calls=max_calls)
+        return ToolBroker(
+            RunContext(db, self.run_id, self.src, self.run_dir),
+            adapters=default_adapters(self.config, store=db),
+            max_calls=max_calls,
+            max_tool_seconds=max_tool_seconds,
+        )
 
 
 def _open(workspace: Path | None) -> Workspace:
@@ -897,7 +904,7 @@ def _scheduler(
 ):
     from .challenge import make_challenge_handler, make_ranker_handler
     from .scheduler import BlackboardScheduler
-    from .summaries import make_summary_handler
+    from .summaries import make_dispute_handler, make_summary_handler
 
     main = _agent(adapter)
     adapters = {"default": main, "challenge": _agent(challenge_adapter, binary=challenge_binary)}
@@ -911,9 +918,15 @@ def _scheduler(
     ranker = make_ranker_handler(skills, ws.src, model=ranker_model) if cfg.prefilter.ranker.get("enabled") else None
     return BlackboardScheduler(
         ws.store, ws.run_dir, cfg, skills, adapters, ws.broker(), run_id=ws.run_id,
-        summary_handler=make_summary_handler(ws.src, challenge_threshold=cfg.summaries.challenge_threshold,
-                                             model=summary_model)
+        summary_handler=make_summary_handler(
+            ws.src,
+            challenge_threshold=cfg.summaries.challenge_threshold,
+            model=summary_model,
+            closure_depth=cfg.prefilter.closure_depth,
+            confirm_over=cfg.summaries.invalidation_confirm_over,
+        )
         if cfg.summaries.enabled else None,
+        dispute_handler=make_dispute_handler() if cfg.summaries.enabled else None,
         challenge_handler=make_challenge_handler(ws.src, confirm_over=cfg.summaries.invalidation_confirm_over,
                                                  model=challenge_eff_model, timeout_s=challenge_timeout)
         if challenge else None,
@@ -1148,7 +1161,7 @@ def show(hyp_id: str, workspace: Optional[Path] = WorkspaceOpt):
     """Hypothesis path, multi-agent trail, evidence and verdict history."""
     from .tui_review import render_item
     with _open(workspace) as ws:
-        render_item(console, ws.store, _review_item(ws, hyp_id), ws.src)
+        render_item(console, ws.store, _review_item(ws, hyp_id), ws.src, run_dir=ws.run_dir)
 
 
 @app.command()
@@ -1171,7 +1184,8 @@ def review(
         verdicts = [v for v, on in (("confirmed", confirm), ("dismissed", dismiss), ("inconclusive", inconclusive)) if on]
         if interactive:
             review_loop(console, ws.store, ws.run_id, ws.src, reviewer=actor,
-                        confirm_over=ws.config.summaries.invalidation_confirm_over, start=hyp_id)
+                        confirm_over=ws.config.summaries.invalidation_confirm_over, start=hyp_id,
+                        run_dir=ws.run_dir)
             return
         if not hyp_id:
             table = Table("hyp", "score", "skill", "unit status", "path", "claim", title="review queue")
@@ -1257,7 +1271,7 @@ def report(fmt: str = typer.Option("md", "--format", help="md | json"), workspac
     """Export report-rNNNN.md / .json for the current review revision."""
     from .report import export_report
     with _open(workspace) as ws:
-        path = export_report(ws.store, ws.run_id, ws.reports_dir, fmt=fmt)
+        path = export_report(ws.store, ws.run_id, ws.reports_dir, fmt=fmt, src_root=ws.src, run_dir=ws.run_dir)
         console.print(f"[green]✓[/green] report written: {path}", soft_wrap=True)
 
 

@@ -65,7 +65,7 @@ max_followup_depth: 2
 ---
 
 ## 侦察与技术栈挂载 (Recon)
-1. 用 `q.sinks("EXEC")` 扫描全库所有的进程执行点及自定义命令封装工具类（如 `ShellUtils`、`CommandRunner`）。
+1. 用 `q.sinks("cmd_injection")` 扫描全库所有的进程执行点及自定义命令封装工具类（如 `ShellUtils`、`CommandRunner`）。
 2. 检查项目是否存在统一的命令参数校验器或主机名白名单配置。
 3. 预筛自动排除所有实参均为硬编码常量的调用（如 `uname -r`）。
 

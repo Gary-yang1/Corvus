@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import json
 import re
 from collections import deque
 from collections.abc import Iterable
@@ -22,6 +23,7 @@ from .models import (
     HypStatus,
     RequiredStep,
     SkillSpec,
+    SnapshotFile,
     StepAnswerRecord,
     UnitConclusion,
     UnitStatus,
@@ -288,16 +290,106 @@ def _extract_config_meta(rel_path: str, full_lines: list[str], start_line: int, 
 
 # ---------------------------------------------------------------- code / config verification
 
+def resolve_evidence_file(
+    src_root: Path,
+    rel_path: str,
+    *,
+    run_dir: Path | None = None,
+    files_index: dict[str, SnapshotFile] | None = None,
+    require_registered_decompiled: bool = True,
+) -> tuple[str, Path]:
+    """Safely resolve a snapshot source/config or registered `decompiled/...` path.
+
+    Regular paths are confined strictly inside `src_root.resolve()`.
+    Paths under `decompiled/` are confined strictly inside `<run_dir>/decompiled` (no `..`
+    or symlink escape), and when `files_index` is provided and `require_registered_decompiled`
+    is True, must be registered in the `files` manifest with `origin='decompiled'` and `in_scope=True`.
+    """
+    if not rel_path or not rel_path.strip():
+        raise ValueError("evidence path is empty")
+
+    raw_text = rel_path.strip().replace("\\", "/")
+    raw_path = Path(raw_text)
+    norm_rel = _normalize_rel_path(raw_text)
+    root_resolved = Path(src_root).resolve()
+
+    is_decompiled = norm_rel.startswith("decompiled/")
+    if is_decompiled and files_index is not None:
+        indexed = files_index.get(norm_rel)
+        if indexed is not None and indexed.origin != "decompiled":
+            is_decompiled = False
+
+    if is_decompiled:
+        if raw_path.is_absolute() or ".." in raw_path.parts:
+            raise PermissionError(f"path '{rel_path}' escapes decompiled root")
+        eff_run_dir = (
+            Path(run_dir).resolve()
+            if run_dir is not None
+            else (root_resolved.parent if root_resolved.name == "src" else None)
+        )
+        if eff_run_dir is None:
+            raise PermissionError(f"path '{rel_path}' escapes snapshot root (missing run_dir for decompiled root)")
+        decompiled_root = (eff_run_dir / "decompiled").resolve()
+        try:
+            candidate = (eff_run_dir / norm_rel).resolve()
+        except RuntimeError as exc:
+            raise PermissionError(f"path '{rel_path}' could not be resolved within decompiled root") from exc
+        if not candidate.is_relative_to(decompiled_root):
+            raise PermissionError(f"path '{rel_path}' escapes decompiled root")
+        canonical_rel = candidate.relative_to(eff_run_dir).as_posix()
+        if files_index is not None and require_registered_decompiled:
+            rec = files_index.get(canonical_rel)
+            if rec is None or rec.origin != "decompiled" or not rec.in_scope:
+                raise PermissionError(
+                    f"path '{canonical_rel}' is not registered as an in-scope decompiled artifact"
+                )
+        return canonical_rel, candidate
+
+    try:
+        candidate = raw_path.resolve() if raw_path.is_absolute() else (root_resolved / raw_path).resolve()
+    except RuntimeError as exc:
+        raise PermissionError(f"path '{rel_path}' could not be resolved within snapshot root") from exc
+    if not candidate.is_relative_to(root_resolved):
+        raise PermissionError(f"path '{rel_path}' escapes snapshot root")
+    return candidate.relative_to(root_resolved).as_posix(), candidate
+
+
+def _decompiled_fqcn(ev_path: str) -> str | None:
+    """Extract Java class FQCN from a `decompiled/<engine>/<sha256>/...` path."""
+    parts = _normalize_rel_path(ev_path).split("/")
+    if len(parts) < 4 or parts[0] != "decompiled":
+        return None
+    tail = "/".join(parts[3:])
+    for marker in (".jar/", ".war/"):
+        idx = tail.rfind(marker)
+        if idx != -1:
+            tail = tail[idx + len(marker):]
+    for prefix in ("BOOT-INF/classes/", "WEB-INF/classes/"):
+        if tail.startswith(prefix):
+            tail = tail[len(prefix):]
+    for suffix in (".java", ".javap"):
+        if tail.endswith(suffix):
+            tail = tail[:-len(suffix)]
+            break
+    if not tail:
+        return None
+    return tail.replace("/", ".")
+
+
 def verify_code_or_config_evidence(
     src_root: Path,
     ev: EvidenceInput | EvidenceRecord,
     in_scope_paths: set[str] | None = None,
+    *,
+    run_dir: Path | None = None,
+    files_index: dict[str, SnapshotFile] | None = None,
 ) -> VerifiedEvidence | Rejection:
-    """Verify code or config evidence against the read-only source snapshot.
+    """Verify code or config evidence against the read-only source snapshot or decompiled artifacts.
 
     Rules (docs/data-model.md §4.1):
-    1. Path must resolve strictly inside `src_root` and within `in_scope_paths` (if given),
-       otherwise reject with `needs_gap=True, gap_type="out_of_scope"`.
+    1. Path must resolve strictly inside `src_root` (or `<run_dir>/decompiled` for registered
+       `origin='decompiled'` files) and within `in_scope_paths` (if given), otherwise reject
+       with `needs_gap=True, gap_type="out_of_scope"`.
     2. Single evidence span must be at most 80 lines.
     3. Compare normalized `[start_line, end_line]` lines with `quote`.
     4. On mismatch, slide `quote` across the file: relocate ONLY if exactly 1 match exists;
@@ -317,20 +409,21 @@ def verify_code_or_config_evidence(
             gap_type="out_of_scope",
         )
 
-    root_resolved = Path(src_root).resolve()
-    raw_path = Path(ev.path.replace("\\", "/"))
-    candidate = raw_path.resolve() if raw_path.is_absolute() else (root_resolved / raw_path).resolve()
-
-    if not candidate.is_relative_to(root_resolved):
+    try:
+        rel_path, candidate = resolve_evidence_file(
+            src_root,
+            ev.path,
+            run_dir=run_dir,
+            files_index=files_index,
+        )
+    except (PermissionError, ValueError) as exc:
         return Rejection(
             code="out_of_scope",
-            reason=f"path '{ev.path}' escapes snapshot root",
+            reason=str(exc),
             needs_gap=True,
             gap_type="out_of_scope",
             path=ev.path,
         )
-
-    rel_path = candidate.relative_to(root_resolved).as_posix()
 
     if in_scope_paths is not None:
         normalized_scope = {_normalize_rel_path(p) for p in in_scope_paths}
@@ -610,6 +703,69 @@ def build_relevance_context(
     )
 
 
+def _decompiled_is_relevant(
+    store: BlackboardStore,
+    unit_id: str,
+    ev_path: str,
+    ctx: RelevanceContext,
+) -> bool:
+    """Check whether an on-demand `decompiled/...` artifact file is relevant to `unit_id`."""
+    row = store.conn.execute(
+        "SELECT origin, in_scope FROM files WHERE path = ?",
+        (ev_path,),
+    ).fetchone()
+    if row is None or row["origin"] != "decompiled" or not row["in_scope"]:
+        return False
+
+    fqcn = _decompiled_fqcn(ev_path)
+    if not fqcn:
+        return False
+    simple = fqcn.rsplit(".", 1)[-1]
+
+    # 1. Check whether the decompiled class matches any symbol or adjacent edge in the unit closure
+    candidate_symbols: set[str] = set(ctx.relevant_symbols)
+    if ctx.relevant_symbols:
+        for src, dst in store.conn.execute("SELECT src, dst FROM edges"):
+            if src in ctx.relevant_symbols:
+                candidate_symbols.add(dst)
+            elif dst in ctx.relevant_symbols:
+                candidate_symbols.add(src)
+
+    for sid in candidate_symbols:
+        clean = sid.removeprefix("java:")
+        owner = clean.partition("#")[0]
+        if owner == fqcn or owner.startswith(f"{fqcn}$") or fqcn in clean:
+            return True
+        if simple and (owner == simple or owner.endswith(f".{simple}")):
+            return True
+
+    # 2. Check whether this unit's own tasks (or an explicit human tool call) decompiled this class
+    unit_task_ids = {
+        r["id"]
+        for r in store.conn.execute("SELECT id FROM tasks WHERE unit_id = ?", (unit_id,)).fetchall()
+    }
+    tc_rows = store.conn.execute(
+        "SELECT attempt_ref, args_norm FROM tool_calls "
+        "WHERE op IN ('decompile.class', 'decompile.bytecode') AND policy_decision = 'allow'"
+    ).fetchall()
+    for tc in tc_rows:
+        att_ref = str(tc["attempt_ref"] or "")
+        att_task = att_ref.partition("#")[0]
+        if att_ref != "human" and att_task not in unit_task_ids:
+            continue
+        try:
+            args = json.loads(tc["args_norm"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        tc_fqcn = str(args.get("fqcn") or "").strip()
+        if not tc_fqcn:
+            continue
+        if tc_fqcn == fqcn or tc_fqcn.startswith(f"{fqcn}$") or fqcn.startswith(f"{tc_fqcn}$"):
+            return True
+
+    return False
+
+
 def check_relevance(
     store: BlackboardStore,
     unit_id: str,
@@ -625,7 +781,9 @@ def check_relevance(
     1. Symbols on the unit's forward/backward call closure (entry, callees, sanitizers, sink, callers);
     2. Recognized global controls (`TargetSymbol` with `target_kind='config'`);
     3. Symbols/files referenced by confirmed `Convention`s or valid `SharedFact`s;
-    4. Build dependency manifests or application config files.
+    4. Build dependency manifests or application config files;
+    5. Registered in-scope on-demand `decompiled/...` classes referenced by the unit closure or
+       retrieved via `decompile.*` during the unit's investigation.
     """
     if str(ev.kind) in (EvidenceKind.tool, EvidenceKind.runtime):
         return True
@@ -643,6 +801,10 @@ def check_relevance(
     )
 
     if ev_path in ctx.relevant_paths:
+        return True
+
+    # 5. Registered in-scope on-demand decompiled artifact classes
+    if ev_path.startswith("decompiled/") and _decompiled_is_relevant(store, unit_id, ev_path, ctx):
         return True
 
     # Check overlap against confirmed convention evidence anchors
@@ -688,11 +850,22 @@ def verify_evidence(
     in_scope_paths: set[str] | None = None,
     extra_symbols: Iterable[str] = (),
     relevance_ctx: RelevanceContext | None = None,
+    run_dir: Path | None = None,
 ) -> VerifiedEvidence | Rejection:
     """Unified entry point to verify code, config, or tool evidence (and check relevance for a unit)."""
     if str(ev.kind) == EvidenceKind.tool:
         return verify_tool_evidence(store, run_id, ev)
-    result = verify_code_or_config_evidence(src_root, ev, in_scope_paths=in_scope_paths)
+    eff_run_dir = run_dir or (store.db_path.parent if getattr(store, "db_path", None) else None)
+    files_index: dict[str, SnapshotFile] | None = None
+    if ev.path and _normalize_rel_path(ev.path).startswith("decompiled/"):
+        files_index = {_normalize_rel_path(f.path): f for f in store.list_files()}
+    result = verify_code_or_config_evidence(
+        src_root,
+        ev,
+        in_scope_paths=in_scope_paths,
+        run_dir=eff_run_dir,
+        files_index=files_index,
+    )
     if isinstance(result, Rejection):
         return result
     if unit_id is not None:

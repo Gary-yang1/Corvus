@@ -21,6 +21,7 @@ from .review import GapBlockedError, ReviewConflict, ReviewItem, build_review_it
     submit_review, symbol_label
 from .store import BlackboardStore
 from .summaries import invalidate_summary
+from .validator import resolve_evidence_file
 
 KEYS_HELP = "[c]确认 [d]排除 [i]证据不足 [s]查看摘要 [!]标记摘要有误 [k]查看SKILL.md [n]下一条 [q]退出"
 CHALLENGE_TEXT = {"refuted": "已找到反证", "not_found": "未找到反证", "undetermined": "无法判定"}
@@ -31,15 +32,41 @@ def _lexer(path: str | None) -> str:
     return LEXER.get(Path(path or "").suffix, "text")
 
 
-def _snippet(src_root: Path, path: str | None, start: int | None, end: int | None, quote: str) -> tuple[str, int]:
-    """Evidence lines re-read from the read-only snapshot (falls back to the recorded quote)."""
-    if path and start and end and (src_root / path).is_file():
-        lines = (src_root / path).read_text(encoding="utf-8").splitlines()[start - 1:end]
-        return "\n".join(lines), start
+def _snippet(
+    src_root: Path,
+    path: str | None,
+    start: int | None,
+    end: int | None,
+    quote: str,
+    *,
+    run_dir: Path | None = None,
+) -> tuple[str, int]:
+    """Evidence lines re-read from the read-only snapshot or decompiled root (falls back to recorded quote)."""
+    if path and start and end:
+        try:
+            _, file_path = resolve_evidence_file(
+                src_root,
+                path,
+                run_dir=run_dir,
+                require_registered_decompiled=False,
+            )
+            if file_path.is_file():
+                lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()[start - 1:end]
+                return "\n".join(lines), start
+        except (PermissionError, ValueError, OSError):
+            pass
     return quote, start or 1
 
 
-def render_item(console: Console, store: BlackboardStore, item: ReviewItem, src_root: Path) -> None:
+def render_item(
+    console: Console,
+    store: BlackboardStore,
+    item: ReviewItem,
+    src_root: Path,
+    *,
+    run_dir: Path | None = None,
+) -> None:
+    eff_run_dir = run_dir or (store.db_path.parent if getattr(store, "db_path", None) else None)
     hyp, unit = item.hyp, item.unit
     challenge = (f"挑战({item.challenge.model or 'agent'}): {CHALLENGE_TEXT.get(item.challenge.verdict, item.challenge.verdict)}"
                  if item.challenge else "挑战: 未执行")
@@ -58,7 +85,7 @@ def render_item(console: Console, store: BlackboardStore, item: ReviewItem, src_
     for ev in item.evidences:
         stance = item.stances.get(ev.id, "context")
         where = f"{ev.path}:{ev.start_line}-{ev.end_line}" if ev.path else f"tool_call {ev.tool_call_id}"
-        code, first = _snippet(src_root, ev.path, ev.start_line, ev.end_line, ev.quote)
+        code, first = _snippet(src_root, ev.path, ev.start_line, ev.end_line, ev.quote, run_dir=eff_run_dir)
         title = escape(f"[{stance} {ev.id}] {where} · {ev.kind}" + (" · 已重定位" if ev.relocated else ""))
         console.print(Panel(Syntax(code, _lexer(ev.path), line_numbers=True, start_line=first, word_wrap=True),
                             title=title, title_align="left"))
@@ -104,6 +131,7 @@ def read_key(console: Console) -> str:
 
 def review_loop(console: Console, store: BlackboardStore, run_id: str, src_root: Path, *, reviewer: str,
                 confirm_over: int = 20, start: str | None = None,
+                run_dir: Path | None = None,
                 key_reader: Callable[[Console], str] = read_key,
                 ask: Callable[[str], str] | None = None) -> dict[str, int]:
     """Walk the review queue (highest score first). Returns verdict counts."""
@@ -119,7 +147,7 @@ def review_loop(console: Console, store: BlackboardStore, run_id: str, src_root:
     while idx < len(queue):
         item = _current_item(store, run_id, queue[idx])
         console.print(f"[dim]({idx + 1}/{len(queue)})[/dim]")
-        render_item(console, store, item, src_root)
+        render_item(console, store, item, src_root, run_dir=run_dir)
         console.print(escape(KEYS_HELP))
         key = key_reader(console).lower()
         if key == "q":

@@ -20,17 +20,29 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "fastapi>=0.115", "uvicorn>=0.30"]
+dev = ["pytest>=8.0"]
 
 [project.scripts]
 corvus = "corvus.cli:app"
 corvus-mcp = "corvus.mcp_broker:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+packages = [
+    "corvus",
+    "corvus.agents",
+    "corvus.indexer",
+    "corvus.tools",
+    "corvus.web",
+    "corvus._builtin_skills",
+]
+
+[tool.setuptools.package-dir]
+"" = "src"
+"corvus._builtin_skills" = "skills"
 
 [tool.setuptools.package-data]
 corvus = ["web/assets/*"]
+"corvus._builtin_skills" = ["*/SKILL.md", "*/references/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

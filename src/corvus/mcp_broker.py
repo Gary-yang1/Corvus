@@ -18,7 +18,7 @@ from .config import CorvusConfig, load_config
 from .models import ToolCallRecord
 from .store import BlackboardStore
 from .tools import BuiltinIndexAdapter, DecompilerAdapter, OperationSpec, RunContext, ToolAdapter, ToolOutput, truncate_and_persist
-from .tools.builtin_index import resolve_snapshot_path
+from .tools.builtin_index import resolve_readable_path, resolve_snapshot_path
 from .tools.protocol import canonical_json
 
 
@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS mcp_attempt_tokens (
 _QUOTA_TABLE = """
 CREATE TABLE IF NOT EXISTS mcp_attempt_usage (
     run_id TEXT NOT NULL, attempt_ref TEXT NOT NULL, calls INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (run_id, attempt_ref)
 )
 """
@@ -93,11 +94,15 @@ class ToolBroker:
     def __init__(
         self, run: RunContext, *, adapters: list[ToolAdapter] | None = None,
         allowed_operations: set[str] | None = None, max_calls: int = 60,
+        max_tool_seconds: float | None = 300.0,
     ):
         if max_calls < 0:
             raise ValueError("max_calls must be nonnegative")
+        if max_tool_seconds is not None and (not isfinite(max_tool_seconds) or max_tool_seconds < 0):
+            raise ValueError("max_tool_seconds must be nonnegative and finite")
         self.run = run
         self.max_calls = max_calls
+        self.max_tool_seconds = max_tool_seconds
         self.allowed_operations = frozenset(allowed_operations) if allowed_operations is not None else None
         self._operations: dict[str, tuple[ToolAdapter, OperationSpec]] = {}
         for adapter in default_adapters(store=run.store) if adapters is None else adapters:
@@ -116,6 +121,15 @@ class ToolBroker:
             with run.store.transaction(immediate=True) as connection:
                 for table in (_TOKEN_TABLE, _QUOTA_TABLE, _CACHE_TABLE):
                     connection.execute(table)
+        cols = {
+            row["name"]
+            for row in run.store.conn.execute("PRAGMA table_info(mcp_attempt_usage)").fetchall()
+        }
+        if "duration_ms" not in cols:
+            with run.store.transaction(immediate=True) as connection:
+                connection.execute(
+                    "ALTER TABLE mcp_attempt_usage ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0"
+                )
 
     def _operation_allowed(self, spec: OperationSpec) -> bool:
         return spec.read_only and (self.allowed_operations is None or spec.name in self.allowed_operations)
@@ -211,18 +225,48 @@ class ToolBroker:
                 return denial
             if self.max_calls == 0:
                 return "per_attempt.max_calls exceeded"
-            reserved = connection.execute(
-                "INSERT INTO mcp_attempt_usage (run_id, attempt_ref, calls) VALUES (?, ?, 1) "
-                "ON CONFLICT (run_id, attempt_ref) DO UPDATE SET calls = calls + 1 WHERE calls < ?",
-                (self.run.run_id, identity.ref, self.max_calls),
+            max_tool_ms = (
+                int(self.max_tool_seconds * 1000)
+                if self.max_tool_seconds is not None
+                else None
             )
-            return "" if reserved.rowcount == 1 else "per_attempt.max_calls exceeded"
+            if max_tool_ms is not None and max_tool_ms <= 0:
+                return "per_attempt.max_tool_seconds exceeded"
+            if max_tool_ms is not None:
+                reserved = connection.execute(
+                    "INSERT INTO mcp_attempt_usage (run_id, attempt_ref, calls, duration_ms) VALUES (?, ?, 1, 0) "
+                    "ON CONFLICT (run_id, attempt_ref) DO UPDATE SET calls = calls + 1 "
+                    "WHERE calls < ? AND duration_ms < ?",
+                    (self.run.run_id, identity.ref, self.max_calls, max_tool_ms),
+                )
+            else:
+                reserved = connection.execute(
+                    "INSERT INTO mcp_attempt_usage (run_id, attempt_ref, calls, duration_ms) VALUES (?, ?, 1, 0) "
+                    "ON CONFLICT (run_id, attempt_ref) DO UPDATE SET calls = calls + 1 WHERE calls < ?",
+                    (self.run.run_id, identity.ref, self.max_calls),
+                )
+            if reserved.rowcount == 1:
+                return ""
+            row = connection.execute(
+                "SELECT calls, duration_ms FROM mcp_attempt_usage WHERE run_id = ? AND attempt_ref = ?",
+                (self.run.run_id, identity.ref),
+            ).fetchone()
+            if max_tool_ms is not None and row is not None and int(row["duration_ms"]) >= max_tool_ms:
+                return "per_attempt.max_tool_seconds exceeded"
+            return "per_attempt.max_calls exceeded"
 
     def _finish(
         self, record: ToolCallRecord, started: float, output: ToolOutput | None = None, *, error: str | None = None,
     ) -> ToolInvocation:
         record.duration_ms = int((monotonic() - started) * 1000)
-        self.run.store.insert_tool_call(record)
+        with self.run.store.transaction(immediate=True) as connection:
+            self.run.store.insert_tool_call(record)
+            if record.policy_decision == "allow" and record.attempt_ref and record.attempt_ref != "human":
+                connection.execute(
+                    "UPDATE mcp_attempt_usage SET duration_ms = duration_ms + ? "
+                    "WHERE run_id = ? AND attempt_ref = ?",
+                    (record.duration_ms, self.run.run_id, record.attempt_ref),
+                )
         return ToolInvocation(
             **asdict(output or ToolOutput(text="")), tool_call_id=record.id,
             policy_decision=record.policy_decision, policy_reason=record.policy_reason or "",
@@ -265,7 +309,7 @@ class ToolBroker:
         try:
             arguments = spec.parameters.model_validate(args).model_dump(mode="json")
             if op in {"fs.read_lines", "fs.grep"}:
-                resolve_snapshot_path(self.run.src_root, arguments["path"])
+                resolve_readable_path(self.run, arguments["path"])
         except ValidationError as error:
             fields = ", ".join(
                 ".".join(map(str, entry["loc"])) or "object" for entry in error.errors(include_input=False)
@@ -378,10 +422,12 @@ def main() -> None:
         if len(runs) != 1:
             raise SystemExit("run.db must contain exactly one audit run")
         run = RunContext(store, runs[0]["id"], src_root, run_dir)
+        per_attempt = config.tools.get("per_attempt", {})
         broker = ToolBroker(
             run,
             adapters=default_adapters(config, store=store),
-            max_calls=config.tools.get("per_attempt", {}).get("max_calls", 60),
+            max_calls=int(per_attempt.get("max_calls", 60)),
+            max_tool_seconds=float(per_attempt.get("max_tool_seconds", 300)),
         )
         if broker.validate_attempt_token(token) is None:
             raise SystemExit("invalid or expired CORVUS_ATTEMPT_TOKEN")

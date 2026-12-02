@@ -25,6 +25,7 @@ from .review import (
     symbol_label,
 )
 from .store import BlackboardStore
+from .validator import resolve_evidence_file
 
 SECTION_TITLES = (
     "批次与技能信息",
@@ -50,13 +51,21 @@ FENCE_LANG = {".java": "java", ".xml": "xml", ".sql": "sql", ".yml": "yaml", ".y
 
 # ---------------------------------------------------------------- document
 
-def build_report(store: BlackboardStore, run_id: str, src_root: Path | None = None) -> dict:
+def build_report(
+    store: BlackboardStore,
+    run_id: str,
+    src_root: Path | None = None,
+    *,
+    run_dir: Path | None = None,
+) -> dict:
     """Collect the whole report as plain JSON.
 
-    With `src_root` every code/config snippet is re-read from the snapshot and its SHA-256
-    recomputed (`hash_matches_snapshot`); without it the stored quote and hash are shown.
+    With `src_root` every code/config snippet is re-read from the snapshot (or `<run_dir>/decompiled`
+    for registered decompiled artifacts) and its SHA-256 recomputed (`hash_matches_snapshot`);
+    without it the stored quote and hash are shown.
     """
     run = store.get_run(run_id)
+    eff_run_dir = run_dir or (store.db_path.parent if getattr(store, "db_path", None) else None)
     skills = load_skills(store, run_id)
     units = store.list_units()
     unit_of = {u.id: u for u in units}
@@ -80,7 +89,7 @@ def build_report(store: BlackboardStore, run_id: str, src_root: Path | None = No
         "batch": _batch(store, run, skills, repo),
         "cost": _cost(store, run, skills, unit_of),
         "summary": _summary(run_id, skills, units, hyps, gaps, findings, confirmed, pending),
-        "findings": _findings(findings, confirmed, latest, items, src_root),
+        "findings": _findings(findings, confirmed, latest, items, src_root, run_dir=eff_run_dir),
         "open_items": _open_items(hyps, latest, items, gaps),
         "units": _units(units, hyps, gaps, targets),
         "summaries": _summaries(store, run_id, units),
@@ -197,7 +206,13 @@ def _summary(run_id: str, skills: dict, units: list[AuditUnit], hyps: list[Hypot
     return {"total": block(None), "by_skill": [block(skill_id) for skill_id in skills], "disclaimer": DISCLAIMER}
 
 
-def _evidence_view(ev: EvidenceRecord, stance: str | None, src_root: Path | None) -> dict:
+def _evidence_view(
+    ev: EvidenceRecord,
+    stance: str | None,
+    src_root: Path | None,
+    *,
+    run_dir: Path | None = None,
+) -> dict:
     view = {
         "id": ev.id, "kind": ev.kind, "stance": stance, "status": ev.status, "relocated": ev.relocated,
         "relevant": ev.relevant, "path": ev.path, "start_line": ev.start_line, "end_line": ev.end_line,
@@ -207,13 +222,29 @@ def _evidence_view(ev: EvidenceRecord, stance: str | None, src_root: Path | None
         "hash_matches_snapshot": None,
     }
     if src_root is not None and ev.path and ev.start_line and ev.end_line:
-        raw = b"".join((Path(src_root) / ev.path).read_bytes().splitlines(keepends=True)[ev.start_line - 1:ev.end_line])
-        view["snippet"] = raw.decode("utf-8", errors="replace")
-        view["hash_matches_snapshot"] = hashlib.sha256(raw).hexdigest() == ev.sha256
+        try:
+            _, file_path = resolve_evidence_file(
+                Path(src_root),
+                ev.path,
+                run_dir=run_dir,
+                require_registered_decompiled=False,
+            )
+            if file_path.is_file():
+                raw = b"".join(file_path.read_bytes().splitlines(keepends=True)[ev.start_line - 1:ev.end_line])
+                view["snippet"] = raw.decode("utf-8", errors="replace")
+                view["hash_matches_snapshot"] = hashlib.sha256(raw).hexdigest() == ev.sha256
+        except (PermissionError, ValueError, OSError):
+            view["hash_matches_snapshot"] = False
     return view
 
 
-def _finding_entry(hyp: HypothesisRecord, item: ReviewItem, src_root: Path | None) -> dict:
+def _finding_entry(
+    hyp: HypothesisRecord,
+    item: ReviewItem,
+    src_root: Path | None,
+    *,
+    run_dir: Path | None = None,
+) -> dict:
     review = item.reviews[-1] if item.reviews else None
     challenge = item.challenge
     return {
@@ -221,7 +252,7 @@ def _finding_entry(hyp: HypothesisRecord, item: ReviewItem, src_root: Path | Non
         "label": symbol_label(item.target_symbol), "path": item.path, "score": hyp.score,
         "stale": hyp.status == "stale", "claim": hyp.claim, "missing_control": hyp.missing_control,
         # only program-verified evidence may back a Finding
-        "evidences": [_evidence_view(ev, item.stances.get(ev.id), src_root)
+        "evidences": [_evidence_view(ev, item.stances.get(ev.id), src_root, run_dir=run_dir)
                       for ev in item.evidences if ev.status == "verified"],
         "summaries": item.summaries,
         "challenge": None if challenge is None else {
@@ -233,8 +264,15 @@ def _finding_entry(hyp: HypothesisRecord, item: ReviewItem, src_root: Path | Non
     }
 
 
-def _findings(findings: list[FindingRecord], confirmed: dict, latest: dict, items: dict,
-              src_root: Path | None) -> dict:
+def _findings(
+    findings: list[FindingRecord],
+    confirmed: dict,
+    latest: dict,
+    items: dict,
+    src_root: Path | None,
+    *,
+    run_dir: Path | None = None,
+) -> dict:
     hyps_of_root: dict[str, list[HypothesisRecord]] = defaultdict(list)
     for item in items.values():
         hyps_of_root[item.hyp.root_key].append(item.hyp)
@@ -249,7 +287,7 @@ def _findings(findings: list[FindingRecord], confirmed: dict, latest: dict, item
                 "reason": f"当前无已确认假设（{verdicts}）" if verdicts else "本批次没有该根因下的假设",
             })
             continue
-        entries = [_finding_entry(h, items[h.id], src_root) for h in live]
+        entries = [_finding_entry(h, items[h.id], src_root, run_dir=run_dir) for h in live]
         active.append({
             "id": f.id, "root_key": f.root_key, "skill_id": f.skill_id, "severity": f.severity,
             "title": f.title, "impact": f.impact, "remediation": f.remediation,
@@ -539,15 +577,35 @@ def _join(lines: list[str]) -> str:
     return "\n".join(out).rstrip("\n") + "\n"
 
 
-def render_markdown_report(store: BlackboardStore, run_id: str, src_root: Path | None = None) -> str:
-    return _join(_markdown(build_report(store, run_id, src_root)))
+def render_markdown_report(
+    store: BlackboardStore,
+    run_id: str,
+    src_root: Path | None = None,
+    *,
+    run_dir: Path | None = None,
+) -> str:
+    return _join(_markdown(build_report(store, run_id, src_root, run_dir=run_dir)))
 
 
-def render_json_report(store: BlackboardStore, run_id: str) -> dict:
-    return build_report(store, run_id)
+def render_json_report(
+    store: BlackboardStore,
+    run_id: str,
+    src_root: Path | None = None,
+    *,
+    run_dir: Path | None = None,
+) -> dict:
+    return build_report(store, run_id, src_root, run_dir=run_dir)
 
 
-def export_report(store: BlackboardStore, run_id: str, out_dir: Path | str, fmt: str = "md") -> Path:
+def export_report(
+    store: BlackboardStore,
+    run_id: str,
+    out_dir: Path | str,
+    fmt: str = "md",
+    *,
+    src_root: Path | None = None,
+    run_dir: Path | None = None,
+) -> Path:
     """Write `report-rNNNN.md` / `.json` for the current review revision under `out_dir`.
 
     Aligned with the prototype `save_export`: an existing file of the same revision is kept.
@@ -556,9 +614,15 @@ def export_report(store: BlackboardStore, run_id: str, out_dir: Path | str, fmt:
     """
     revision = store.current_revision(run_id)
     if fmt == "md":
-        target, content = f"report-r{revision:04d}.md", render_markdown_report(store, run_id)
+        target, content = f"report-r{revision:04d}.md", render_markdown_report(
+            store, run_id, src_root=src_root, run_dir=run_dir,
+        )
     elif fmt == "json":
-        content = json.dumps(render_json_report(store, run_id), ensure_ascii=False, indent=2) + "\n"
+        content = json.dumps(
+            render_json_report(store, run_id, src_root=src_root, run_dir=run_dir),
+            ensure_ascii=False,
+            indent=2,
+        ) + "\n"
         target = f"report-r{revision:04d}.json"
     else:
         raise ValueError(f"unsupported report format: {fmt!r} (expected 'md' or 'json')")

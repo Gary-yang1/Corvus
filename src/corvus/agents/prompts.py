@@ -241,7 +241,12 @@ def build_challenge_prompt(skill: SkillSpec, active_refs: list[str], hypothesis:
 
 def build_simple_prompt(role: str, skill: SkillSpec, body: str) -> Prompt:
     """Rank / followup prompts: role intro + skill criteria + one wrapped data block."""
-    intro = {"rank": "你是 corvus 的 Ranker Agent：只给出 0–3 的可疑度评分与一句理由，评分只影响调度顺序。",
-             "followup": "你是 corvus 的 Followup Agent：只回答父任务提出的具体子问题，补充证据或确认缺口。"}[role]
+    intro = {
+        "rank": "你是 corvus 的 Ranker Agent：只给出 0–3 的可疑度评分与一句理由，评分只影响调度顺序。",
+        "followup": (
+            "你是 corvus 的 Followup Agent：回答父任务提出的具体子问题，补充已校验证据（steps/evidence）；"
+            "若确认漏洞路径可补充 hypotheses；若仍需跨文件深挖且未超过最大深度可派生 followups；确实无法核查时再记 gaps。"
+        ),
+    }[role]
     user = _join(_skill_header(skill), _criteria(skill), wrap_untrusted_code("任务材料", body), output_contract(role))
     return Prompt(f"{intro}\n\n{INJECTION_RULE}\n{JSON_RULE}", user)

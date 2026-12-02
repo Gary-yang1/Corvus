@@ -132,6 +132,7 @@ def _verify_counter_evidences(
     *,
     src_root: Path | None,
     unit_id: str | None,
+    run_dir: Path | None = None,
 ) -> list[tuple[str, VerifiedEvidence]]:
     """Verify counter-evidences against disk/index before acquiring a SQLite write transaction."""
     in_scope = {f.path for f in store.list_files() if f.in_scope} or None
@@ -149,6 +150,7 @@ def _verify_counter_evidences(
             unit_id=unit_id,
             in_scope_paths=in_scope,
             relevance_ctx=rel_ctx,
+            run_dir=run_dir,
         )
         if isinstance(res, Rejection):
             continue
@@ -237,6 +239,7 @@ def run_challenge_for_hypothesis(
         out,
         src_root=eff_src_root,
         unit_id=hyp.unit_id,
+        run_dir=broker.run.run_dir if broker else None,
     )
 
     # Hard rule: `refuted` without any valid verified counter-evidence downgrades to `undetermined`
@@ -382,6 +385,7 @@ def run_challenge_for_summary(
         out,
         src_root=eff_src_root,
         unit_id=None,
+        run_dir=broker.run.run_dir if broker else None,
     )
 
     verdict = ChallengeVerdict(out.verdict)

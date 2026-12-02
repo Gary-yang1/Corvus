@@ -26,7 +26,13 @@ from ..report import render_json_report, render_markdown_report
 from ..review import GapBlockedError, ReviewConflict, load_skills, resolve_gaps, submit_review, sync_findings
 from ..scheduler import BlackboardScheduler, GateBlockedError
 from ..store import BlackboardStore
-from ..summaries import enqueue_hot_summary_tasks, invalidate_summary, make_summary_handler, restore_summary
+from ..summaries import (
+    enqueue_hot_summary_tasks,
+    invalidate_summary,
+    make_dispute_handler,
+    make_summary_handler,
+    restore_summary,
+)
 from ..tools import RunContext
 from .exporter import build_view_model, render_html
 
@@ -186,11 +192,14 @@ class _RunController:
         src_root = self.run_dir / "src"
         skills = load_skills(store, self.run_id)
         adapters = self.adapters_factory(adapter, challenge_adapter)
-        max_calls = int(cfg.tools.get("per_attempt", {}).get("max_calls", 60))
+        per_attempt = cfg.tools.get("per_attempt", {})
+        max_calls = int(per_attempt.get("max_calls", 60))
+        max_tool_seconds = float(per_attempt.get("max_tool_seconds", 300))
         broker = ToolBroker(
             RunContext(store, self.run_id, src_root, self.run_dir),
             adapters=default_adapters(cfg, store=store),
             max_calls=max_calls,
+            max_tool_seconds=max_tool_seconds,
         )
         ranker = make_ranker_handler(skills, src_root) if cfg.prefilter.ranker.get("enabled") else None
         return BlackboardScheduler(
@@ -202,10 +211,16 @@ class _RunController:
             broker,
             run_id=self.run_id,
             summary_handler=(
-                make_summary_handler(src_root, challenge_threshold=cfg.summaries.challenge_threshold)
+                make_summary_handler(
+                    src_root,
+                    challenge_threshold=cfg.summaries.challenge_threshold,
+                    closure_depth=cfg.prefilter.closure_depth,
+                    confirm_over=cfg.summaries.invalidation_confirm_over,
+                )
                 if cfg.summaries.enabled
                 else None
             ),
+            dispute_handler=make_dispute_handler() if cfg.summaries.enabled else None,
             challenge_handler=(
                 make_challenge_handler(src_root, confirm_over=cfg.summaries.invalidation_confirm_over)
                 if enable_challenge

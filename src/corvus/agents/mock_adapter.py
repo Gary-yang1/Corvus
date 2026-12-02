@@ -30,12 +30,11 @@ def _default_output(request: AgentRequest) -> dict:
         gaps = [{"key": f"g_{s}", "step": s, "type": "mock_unscripted", "need": "mock adapter has no script"}
                 for s in ctx.get("step_ids", [])]
         if role == "followup":
-            return {"steps": {}, "evidence": [], "gaps": gaps}
+            return {"steps": {}, "evidence": [], "hypotheses": [], "gaps": gaps, "followups": []}
         return {"steps": {}, "conclusion": "incomplete", "evidence": [], "hypotheses": [],
-                "candidate_summaries": [], "shared_facts": [], "summary_disputes": [], "gaps": gaps, "followups": []}
+                "shared_facts": [], "summary_disputes": [], "gaps": gaps, "followups": []}
     if role == "challenge":
-        return {"verdict": "undetermined", "counter_claim": "mock: no script", "evidence": [], "searched": [],
-                "refutes_summary_facts": []}
+        return {"verdict": "undetermined", "counter_claim": "mock: no script", "evidence": [], "searched": []}
     raise KeyError(f"unknown agent role: {role}")
 
 
@@ -81,9 +80,8 @@ def relocation_retry(correct: dict, offset: int = 1) -> Callable[[AgentRequest],
 
 def refuting_challenge(counter_claim: str, evidence: list[dict[str, Any]], searched: list[str] = ()) -> dict:
     return {"verdict": "refuted", "counter_claim": counter_claim, "evidence": evidence,
-            "searched": list(searched), "refutes_summary_facts": []}
+            "searched": list(searched)}
 
 
 def not_found_challenge(searched: list[str], counter_claim: str = "未找到反证") -> dict:
-    return {"verdict": "not_found", "counter_claim": counter_claim, "evidence": [], "searched": list(searched),
-            "refutes_summary_facts": []}
+    return {"verdict": "not_found", "counter_claim": counter_claim, "evidence": [], "searched": list(searched)}

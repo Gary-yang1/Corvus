@@ -96,8 +96,27 @@ def resolve_snapshot_path(src_root: Path, path: str) -> Path:
     return candidate
 
 
-def _read_lines(run: RunContext, path: str, start_line: int, end_line: int | None) -> dict[str, Any]:
+def resolve_readable_path(run: RunContext, path: str) -> tuple[str, Path]:
+    """Resolve a path in `src_root` or a registered in-scope `decompiled/...` artifact file."""
+    norm = path.strip().replace("\\", "/").lstrip("./")
+    if norm.startswith("decompiled/"):
+        from ..validator import resolve_evidence_file
+
+        files_index = {f.path.replace("\\", "/").lstrip("./"): f for f in run.store.list_files()}
+        if norm in files_index and files_index[norm].origin == "decompiled":
+            return resolve_evidence_file(
+                run.src_root,
+                path,
+                run_dir=run.run_dir,
+                files_index=files_index,
+                require_registered_decompiled=True,
+            )
     target = resolve_snapshot_path(run.src_root, path)
+    return target.relative_to(run.src_root.resolve()).as_posix(), target
+
+
+def _read_lines(run: RunContext, path: str, start_line: int, end_line: int | None) -> dict[str, Any]:
+    rel, target = resolve_readable_path(run, path)
     if not target.is_file():
         raise FileNotFoundError("expected a regular snapshot file")
     with target.open(encoding="utf-8") as source:
@@ -105,21 +124,21 @@ def _read_lines(run: RunContext, path: str, start_line: int, end_line: int | Non
             {"line": number, "text": text.rstrip("\n")}
             for number, text in enumerate(islice(source, start_line - 1, end_line), start_line)
         ]
-    return {"path": target.relative_to(run.src_root.resolve()).as_posix(), "lines": lines}
+    return {"path": rel, "lines": lines}
 
 
 def _grep(run: RunContext, pattern: str, path: str, glob: str | None) -> list[dict[str, Any]]:
-    root = run.src_root.resolve()
-    target = resolve_snapshot_path(root, path)
+    rel, target = resolve_readable_path(run, path)
     if not target.exists():
         raise FileNotFoundError("snapshot search path does not exist")
+    base_root = run.run_dir.resolve() if rel.startswith("decompiled/") else run.src_root.resolve()
     files = sorted(target.rglob("*")) if target.is_dir() else [target]
     matches = []
     for file in files:
         # The snapshot builder omits symlinks. Skip links encountered in recursive searches.
         if file.is_symlink() or not file.is_file():
             continue
-        relative = file.relative_to(root).as_posix()
+        relative = file.relative_to(base_root).as_posix()
         if glob is not None and not fnmatchcase(relative, glob):
             continue
         try:
