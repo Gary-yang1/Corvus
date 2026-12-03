@@ -128,17 +128,61 @@ def _read_lines(run: RunContext, path: str, start_line: int, end_line: int | Non
 
 
 def _grep(run: RunContext, pattern: str, path: str, glob: str | None) -> list[dict[str, Any]]:
-    rel, target = resolve_readable_path(run, path)
-    if not target.exists():
-        raise FileNotFoundError("snapshot search path does not exist")
-    base_root = run.run_dir.resolve() if rel.startswith("decompiled/") else run.src_root.resolve()
-    files = sorted(target.rglob("*")) if target.is_dir() else [target]
+    norm_path = path.strip().replace("\\", "/").lstrip("./")
+    search_targets: list[tuple[str, Path]] = []
+
+    def _registered_decompiled(prefix: str = "") -> list[tuple[str, Path]]:
+        run_root = run.run_dir.resolve()
+        decompiled_root = (run_root / "decompiled").resolve()
+        if not decompiled_root.is_dir():
+            return []
+        out: list[tuple[str, Path]] = []
+        norm_prefix = prefix.rstrip("/")
+        for rec in sorted(run.store.list_files(), key=lambda f: f.path):
+            if not rec.in_scope or rec.origin != "decompiled":
+                continue
+            rpath = rec.path.replace("\\", "/").lstrip("./")
+            if not rpath.startswith("decompiled/"):
+                continue
+            if norm_prefix and rpath != norm_prefix and not rpath.startswith(f"{norm_prefix}/"):
+                continue
+            try:
+                cand = (run_root / rpath).resolve()
+            except OSError:
+                continue
+            if cand.is_relative_to(decompiled_root) and not cand.is_symlink() and cand.is_file():
+                out.append((rpath, cand))
+        return out
+
+    if norm_path in ("", "."):
+        src_root = run.src_root.resolve()
+        for file in sorted(src_root.rglob("*")):
+            if file.is_symlink() or not file.is_file():
+                continue
+            search_targets.append((file.relative_to(src_root).as_posix(), file))
+        search_targets.extend(_registered_decompiled())
+    elif norm_path == "decompiled" or norm_path.startswith("decompiled/"):
+        search_targets = _registered_decompiled(norm_path)
+        if not search_targets:
+            # Fall back to single-file resolution for proper error semantics
+            rel, target = resolve_readable_path(run, path)
+            if not target.exists():
+                raise FileNotFoundError("snapshot search path does not exist")
+            search_targets = [(rel, target)]
+    else:
+        rel, target = resolve_readable_path(run, path)
+        if not target.exists():
+            raise FileNotFoundError("snapshot search path does not exist")
+        base_root = run.run_dir.resolve() if rel.startswith("decompiled/") else run.src_root.resolve()
+        files = sorted(target.rglob("*")) if target.is_dir() else [target]
+        for file in files:
+            # The snapshot builder omits symlinks. Skip links encountered in recursive searches.
+            if file.is_symlink() or not file.is_file():
+                continue
+            search_targets.append((file.relative_to(base_root).as_posix(), file))
+
     matches = []
-    for file in files:
-        # The snapshot builder omits symlinks. Skip links encountered in recursive searches.
-        if file.is_symlink() or not file.is_file():
-            continue
-        relative = file.relative_to(base_root).as_posix()
+    for relative, file in search_targets:
         if glob is not None and not fnmatchcase(relative, glob):
             continue
         try:
@@ -160,7 +204,7 @@ class BuiltinIndexAdapter:
         return ToolHealth(available=True, detail="Built-in source index and snapshot reader")
 
     def prepare(self, run: RunContext) -> PrepareResult:
-        result = query.build_index(run.store, run.run_id, run.src_root)
+        result = query.build_index(run.store, run.run_id, run.src_root, run_dir=run.run_dir)
         return PrepareResult(files=result.files, detail=f"{result.symbols} symbols, {result.edges} edges")
 
     def operations(self) -> list[OperationSpec]:

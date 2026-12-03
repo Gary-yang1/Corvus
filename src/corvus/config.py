@@ -30,8 +30,16 @@ class SourceConfig(_Section):
             "**/pom.xml",
             "**/build.gradle",
             "**/build.gradle.kts",
+            "**/settings.gradle",
+            "**/settings.gradle.kts",
+            "**/gradle.properties",
+            "**/libs.versions.toml",
             "**/application*.yml",
+            "**/application*.yaml",
             "**/application*.properties",
+            "**/bootstrap*.yml",
+            "**/bootstrap*.yaml",
+            "**/bootstrap*.properties",
         ],
         "exclude": ["**/src/test/**", "**/generated/**"],
     })
@@ -79,6 +87,21 @@ class JdkConfig(_Section):
     profiles: dict[str, str] = Field(default_factory=dict)
 
 
+MAVEN_MODES = ("disabled", "local_only", "download")
+
+
+class MavenConfig(_Section):
+    bin: str | None = None
+    home: str | None = None
+    settings: str | None = None
+    local_repo: str | None = None
+    gradle_cache: str | None = None
+    active: str | None = None
+    profiles: dict[str, Any] = Field(default_factory=dict)
+    mode: str = "download"          # disabled | local_only | download
+    max_auto_jars: int = 5
+
+
 class AgentConfig(_Section):
     adapter: str = "mock"
     model: str = "mock"
@@ -93,6 +116,7 @@ class CorvusConfig(_Section):
     source: SourceConfig = Field(default_factory=SourceConfig)
     base_run: str | None = None
     jdk: JdkConfig = Field(default_factory=JdkConfig)
+    maven: MavenConfig = Field(default_factory=MavenConfig)
     artifacts: list[ArtifactConfig] = Field(default_factory=list)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     targets: TargetsConfig = Field(default_factory=TargetsConfig)
@@ -314,12 +338,225 @@ def discover_local_jdks() -> dict[str, Path]:
     return found
 
 
+@dataclass(frozen=True)
+class ResolvedMaven:
+    bin: str
+    home: Path | None
+    settings: Path | None
+    local_repo: Path
+    gradle_cache: Path
+    mode: str
+    max_auto_jars: int
+    source: str
+
+
+_MAVEN_VERSION_RE = re.compile(r"Apache Maven\s+([0-9][^\s(]*)")
+
+
+def normalize_maven_bin(raw: str | Path) -> tuple[str, Path | None]:
+    """Resolve a Maven executable path or MAVEN_HOME directory to `(mvn_bin, maven_home)`."""
+    text = str(raw).strip()
+    path = Path(text).expanduser()
+    suffix = ".cmd" if os.name == "nt" else ""
+    if path.is_dir():
+        candidate = path / "bin" / f"mvn{suffix}"
+        if not candidate.is_file() and os.name == "nt":
+            candidate = path / "bin" / "mvn.bat"
+        return str(candidate), path
+    if path.is_file() or "/" in text or "\\" in text:
+        home = path.parent.parent if path.parent.name == "bin" else None
+        return str(path), home
+    return text, None
+
+
+def detect_maven_version(mvn_bin: str, *, java_home: Path | str | None = None) -> str | None:
+    """Run `<mvn> -v` and return the Apache Maven version string (or None when unavailable)."""
+    executable = mvn_bin if Path(mvn_bin).is_file() else shutil.which(mvn_bin)
+    if not executable:
+        return None
+    try:
+        proc = subprocess.run(
+            [executable, "-v"], capture_output=True, text=True, timeout=10, env=jdk_env(java_home),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if match := _MAVEN_VERSION_RE.search(output):
+        return match.group(1)
+    first = next((line.strip() for line in output.splitlines() if line.strip()), "")
+    return first or None
+
+
+def resolve_maven(
+    config: CorvusConfig | None = None,
+    *,
+    override: str | None = None,
+) -> ResolvedMaven:
+    """Resolve active Maven executable, settings.xml, local M2 repository, and Gradle cache.
+
+    Precedence mirrors `resolve_jdk`:
+      1. explicit `override` (named profile, mvn executable path, or MAVEN_HOME dir)
+      2. `config.maven.bin` / `config.maven.home`
+      3. `config.maven.profiles[config.maven.active]`
+      4. `CORVUS_MVN` / `MAVEN_HOME` / `M2_HOME` environment variables
+      5. `PATH` (`mvn`)
+    """
+    mcfg = config.maven if config is not None else MavenConfig()
+    profiles = mcfg.profiles or {}
+    mode = (mcfg.mode or "download").strip().lower()
+    if mode not in MAVEN_MODES:
+        raise ValueError(f"invalid maven.mode {mcfg.mode!r} (expected one of {', '.join(MAVEN_MODES)})")
+    max_auto_jars = max(0, int(mcfg.max_auto_jars if mcfg.max_auto_jars is not None else 5))
+
+    mvn_bin = "mvn"
+    home: Path | None = None
+    settings: Path | None = None
+    local_repo: Path | None = None
+    gradle_cache: Path | None = None
+    source = "PATH"
+
+    def _apply_profile(entry: Any, label: str) -> None:
+        nonlocal mvn_bin, home, settings, local_repo, gradle_cache, source
+        if isinstance(entry, dict):
+            raw_bin = entry.get("bin") or entry.get("home")
+            if raw_bin:
+                mvn_bin, home = normalize_maven_bin(str(raw_bin))
+            if entry.get("settings"):
+                settings = Path(str(entry["settings"])).expanduser()
+            if entry.get("local_repo"):
+                local_repo = Path(str(entry["local_repo"])).expanduser()
+            if entry.get("gradle_cache"):
+                gradle_cache = Path(str(entry["gradle_cache"])).expanduser()
+            source = label
+        elif isinstance(entry, str) and entry.strip():
+            mvn_bin, home = normalize_maven_bin(entry)
+            source = label
+
+    if override:
+        if override in profiles:
+            _apply_profile(profiles[override], f"cli --mvn (profile:{override})")
+        else:
+            mvn_bin, home = normalize_maven_bin(override)
+            source = "cli --mvn"
+    elif mcfg.bin:
+        mvn_bin, home = normalize_maven_bin(mcfg.bin)
+        source = "config.maven.bin"
+    elif mcfg.home:
+        mvn_bin, home = normalize_maven_bin(mcfg.home)
+        source = "config.maven.home"
+    elif mcfg.active:
+        if mcfg.active in profiles:
+            _apply_profile(profiles[mcfg.active], f"config.maven.profiles[{mcfg.active}]")
+        elif "/" in mcfg.active or "\\" in mcfg.active or Path(mcfg.active).expanduser().exists():
+            mvn_bin, home = normalize_maven_bin(mcfg.active)
+            source = "config.maven.active"
+        else:
+            raise ValueError(
+                f"unknown maven profile {mcfg.active!r} (configured: {', '.join(sorted(profiles)) or 'none'})"
+            )
+    elif env_mvn := os.environ.get("CORVUS_MVN"):
+        mvn_bin, home = normalize_maven_bin(env_mvn)
+        source = "env:CORVUS_MVN"
+    elif env_home := (os.environ.get("MAVEN_HOME") or os.environ.get("M2_HOME")):
+        mvn_bin, home = normalize_maven_bin(env_home)
+        source = "env:MAVEN_HOME"
+
+    # Explicit top-level settings / cache overrides always take priority if set.
+    if mcfg.settings:
+        settings = Path(mcfg.settings).expanduser()
+    elif settings is None and (env_settings := os.environ.get("CORVUS_MVN_SETTINGS")):
+        settings = Path(env_settings).expanduser()
+    elif settings is None:
+        default_settings = Path.home() / ".m2" / "settings.xml"
+        try:
+            if default_settings.is_file():
+                settings = default_settings
+        except OSError:
+            pass
+
+    if mcfg.local_repo:
+        local_repo = Path(mcfg.local_repo).expanduser()
+    elif local_repo is None and (env_repo := os.environ.get("CORVUS_M2_REPO")):
+        local_repo = Path(env_repo).expanduser()
+    elif local_repo is None:
+        local_repo = Path.home() / ".m2" / "repository"
+
+    if mcfg.gradle_cache:
+        gradle_cache = Path(mcfg.gradle_cache).expanduser()
+    elif gradle_cache is None and (env_gradle := os.environ.get("CORVUS_GRADLE_CACHE")):
+        gradle_cache = Path(env_gradle).expanduser()
+    elif gradle_cache is None:
+        gradle_home = Path(os.environ.get("GRADLE_USER_HOME") or (Path.home() / ".gradle")).expanduser()
+        gradle_cache = gradle_home / "caches" / "modules-2" / "files-2.1"
+
+    return ResolvedMaven(
+        bin=mvn_bin,
+        home=home,
+        settings=settings,
+        local_repo=local_repo,
+        gradle_cache=gradle_cache,
+        mode=mode,
+        max_auto_jars=max_auto_jars,
+        source=source,
+    )
+
+
+def apply_maven_choice(cfg: CorvusConfig, value: str) -> CorvusConfig:
+    """Apply a `--mvn` value (named profile, mvn binary path, or MAVEN_HOME dir) onto `cfg.maven`."""
+    choice = value.strip()
+    if not choice:
+        raise ValueError("maven value must not be empty")
+    if choice in cfg.maven.profiles:
+        cfg.maven.active = choice
+        cfg.maven.bin = None
+        cfg.maven.home = None
+        return cfg
+    mvn_bin, home = normalize_maven_bin(choice)
+    cfg.maven.bin = mvn_bin
+    cfg.maven.home = str(home) if home is not None else None
+    cfg.maven.active = None
+    return cfg
+
+
+def discover_local_mavens() -> dict[str, Path]:
+    """Scan common macOS / Linux / SDKMAN Maven locations (best-effort)."""
+    found: dict[str, Path] = {}
+    if on_path := shutil.which("mvn"):
+        found["PATH"] = Path(on_path).resolve()
+    candidates = (
+        ("homebrew", Path("/opt/homebrew/bin/mvn")),
+        ("usr-local", Path("/usr/local/bin/mvn")),
+        ("usr-share-maven", Path("/usr/share/maven/bin/mvn")),
+    )
+    for label, path in candidates:
+        try:
+            if path.is_file() and path.resolve() not in found.values():
+                found[label] = path.resolve()
+        except OSError:
+            continue
+    sdkman_root = Path.home() / ".sdkman" / "candidates" / "maven"
+    try:
+        if sdkman_root.is_dir():
+            for entry in sorted(sdkman_root.iterdir()):
+                if entry.name == "current":
+                    continue
+                cand = entry / "bin" / "mvn"
+                if cand.is_file() and cand.resolve() not in found.values():
+                    found[f"sdkman-{entry.name}"] = cand.resolve()
+    except OSError:
+        pass
+    return found
+
+
 def default_config(
     repo: str = ".",
     commit: str = "",
     skills: list[str] | None = None,
     base_run: str | None = None,
     jdk: str | None = None,
+    maven: str | None = None,
 ) -> CorvusConfig:
     cfg = CorvusConfig(
         source=SourceConfig(repo=repo, commit=commit),
@@ -328,4 +565,6 @@ def default_config(
     )
     if jdk:
         apply_jdk_choice(cfg, jdk)
+    if maven:
+        apply_maven_choice(cfg, maven)
     return cfg

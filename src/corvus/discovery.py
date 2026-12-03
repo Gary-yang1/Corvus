@@ -309,6 +309,7 @@ def _collect_snapshot_evidence(
     eff_root = src_root
     if eff_root is None and (store.db_path.parent / "src").is_dir():
         eff_root = store.db_path.parent / "src"
+    run_dir_cand = store.db_path.parent if getattr(store, "db_path", None) else (eff_root.parent if eff_root else None)
     if eff_root is not None and eff_root.is_dir():
         java_files = [
             f.path for f in store.list_files()
@@ -321,7 +322,7 @@ def _collect_snapshot_evidence(
                 if not p.is_symlink() and p.is_file()
             ]
         for rel in java_files:
-            p = eff_root / rel
+            p = (run_dir_cand / rel) if (rel.startswith("decompiled/") and run_dir_cand is not None) else (eff_root / rel)
             if not p.is_file():
                 continue
             text = p.read_text(encoding="utf-8", errors="replace")
@@ -547,6 +548,10 @@ class CoverageAnomalies:
     suspected_entry_files: list[str] = field(default_factory=list)
     top_unresolved_edges: list[tuple[str, int]] = field(default_factory=list)
     rejected_rules: list[str] = field(default_factory=list)
+    transitive_business_deps: list[tuple[str, list[str]]] = field(default_factory=list)
+    shell_materialized_jars: list[str] = field(default_factory=list)
+    failed_decompile_classes: list[tuple[str, list[str]]] = field(default_factory=list)
+    thin_repo_starters: list[str] = field(default_factory=list)
     report_text: str = ""
 
     @property
@@ -556,6 +561,10 @@ class CoverageAnomalies:
             or self.suspected_entry_files
             or self.top_unresolved_edges
             or self.rejected_rules
+            or self.transitive_business_deps
+            or self.shell_materialized_jars
+            or self.failed_decompile_classes
+            or self.thin_repo_starters
         )
 
 
@@ -564,8 +573,11 @@ def analyze_coverage_anomalies(
     skills: Mapping[str, SkillSpec] | Sequence[SkillSpec],
     *,
     rejected_rules: Sequence[str] = (),
+    run_dir: Path | None = None,
 ) -> CoverageAnomalies:
     """Compute deterministic index/prefilter coverage anomalies for Phase 3 Recon audit."""
+    from .deps_fetcher import is_generic_framework_group, load_materialized_deps
+
     skill_list = list(skills.values()) if isinstance(skills, Mapping) else list(skills)
     units = store.list_units()
     by_skill_retained: Counter[str] = Counter()
@@ -578,7 +590,8 @@ def analyze_coverage_anomalies(
     skill_counts = {s.id: (by_skill_retained[s.id], by_skill_total[s.id]) for s in skill_list}
 
     # 1. Zero-hit skills with matching high-signal dependencies
-    deps = [d.signature for d in q_deps(store)]
+    dep_symbols = q_deps(store)
+    deps = [d.signature for d in dep_symbols]
     deps_lower = [(d, d.lower()) for d in deps]
     skill_zero_hits: list[tuple[str, list[str]]] = []
     for s in skill_list:
@@ -629,6 +642,54 @@ def analyze_coverage_anomalies(
         unresolved_counter[dst] += 1
     top_unresolved = sorted(unresolved_counter.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
 
+    # 5 & 6. Materialized dependency JAR inspection: transitive business sub-modules, shell starters, failed classes
+    eff_run_dir = run_dir if run_dir is not None else (store.db_path.parent if getattr(store, "db_path", None) else None)
+    mat_records = load_materialized_deps(eff_run_dir) if eff_run_dir is not None else []
+    mat_ga = {
+        (str(r.get("group_id") or "").strip(), str(r.get("artifact_id") or "").strip())
+        for r in mat_records
+    }
+    transitive_business_deps: list[tuple[str, list[str]]] = []
+    shell_materialized_jars: list[str] = []
+    failed_decompile_classes: list[tuple[str, list[str]]] = []
+    for rec in mat_records:
+        g = str(rec.get("group_id") or "").strip()
+        a = str(rec.get("artifact_id") or "").strip()
+        v = str(rec.get("version") or "").strip()
+        parent_coord = f"{g}:{a}:{v}" if v else f"{g}:{a}"
+        total_outer = int(rec.get("total_outer_classes") or 0)
+        if total_outer <= 3:
+            shell_materialized_jars.append(f"{parent_coord} (outer_classes={total_outer})")
+        child_coords: list[str] = []
+        for td in rec.get("transitive_deps") or ():
+            cg = str(td.get("group_id") or "").strip()
+            ca = str(td.get("artifact_id") or "").strip()
+            cv = str(td.get("version") or "").strip()
+            if not cg or not ca:
+                continue
+            if (cg, ca) in mat_ga or is_generic_framework_group(cg):
+                continue
+            child_coords.append(f"{cg}:{ca}:{cv}" if cv else f"{cg}:{ca}")
+        if child_coords:
+            transitive_business_deps.append((parent_coord, child_coords[:15]))
+        failed_cls = [str(c) for c in (rec.get("failed_classes") or ()) if c]
+        if failed_cls:
+            failed_decompile_classes.append((parent_coord, failed_cls[:15]))
+
+    # 7. Thin-repo unmaterialized business starter clue (when 0 JARs materialized so far)
+    thin_repo_starters: list[str] = []
+    if not mat_records and len(java_paths) <= 30:
+        for dep_sym in dep_symbols:
+            dg = str(dep_sym.details.get("group_id") or "").strip()
+            da = str(dep_sym.details.get("artifact_id") or "").strip()
+            if not dg or not da or is_generic_framework_group(dg):
+                continue
+            low_a = da.lower()
+            if any(tok in low_a for tok in ("starter", "core", "sdk", "module", "plugin", "engine", "bi")):
+                if dep_sym.signature not in thin_repo_starters:
+                    thin_repo_starters.append(dep_sym.signature)
+        thin_repo_starters = thin_repo_starters[:15]
+
     # Render concise structured report
     lines = ["### 1. 各启用技能预筛命中统计"]
     for s in skill_list:
@@ -659,12 +720,33 @@ def analyze_coverage_anomalies(
         for reason in rejected_list:
             lines.append(f"- {reason}")
 
+    if shell_materialized_jars or transitive_business_deps:
+        lines.append("\n### 5. 已物化依赖 JAR 的二级业务传递子模块（可在 `missing_dependency_jars` 中拉取）")
+        for sh in shell_materialized_jars:
+            lines.append(f"- 疑似空壳/聚合 Starter：`{sh}`（核心实现可能在下方传递子模块中）")
+        for parent_coord, children in transitive_business_deps:
+            lines.append(f"- `{parent_coord}` 依赖未物化业务子模块: {', '.join(children)}")
+
+    if failed_decompile_classes:
+        lines.append("\n### 6. 反编译失败 / 疑似加密加壳类（盲区告警）")
+        for coord, cls_list in failed_decompile_classes:
+            lines.append(f"- `{coord}` ({len(cls_list)} 个失败类样例): {', '.join(cls_list[:8])}")
+
+    if thin_repo_starters:
+        lines.append("\n### 7. 薄壳仓库未物化业务/Starter 依赖（若核心代码在闭源 JAR 中，请输出 `missing_dependency_jars`）")
+        for dep_sig in thin_repo_starters:
+            lines.append(f"- `{dep_sig}`")
+
     return CoverageAnomalies(
         skill_zero_hits=skill_zero_hits,
         skill_counts=skill_counts,
         suspected_entry_files=suspected_entry_files,
         top_unresolved_edges=top_unresolved,
         rejected_rules=rejected_list,
+        transitive_business_deps=transitive_business_deps,
+        shell_materialized_jars=shell_materialized_jars,
+        failed_decompile_classes=failed_decompile_classes,
+        thin_repo_starters=thin_repo_starters,
         report_text="\n".join(lines),
     )
 
@@ -674,9 +756,12 @@ def build_coverage_anomaly_report(
     skills: Mapping[str, SkillSpec] | Sequence[SkillSpec],
     *,
     rejected_rules: Sequence[str] = (),
+    run_dir: Path | None = None,
 ) -> str:
     """Return a deterministic text report highlighting index/prefilter blind spots."""
-    return analyze_coverage_anomalies(store, skills, rejected_rules=rejected_rules).report_text
+    return analyze_coverage_anomalies(
+        store, skills, rejected_rules=rejected_rules, run_dir=run_dir,
+    ).report_text
 
 
 # ---------------------------------------------------------------- target resolution & user targets

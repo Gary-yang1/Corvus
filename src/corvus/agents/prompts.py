@@ -109,7 +109,7 @@ def build_recon_prompt(skills: list[SkillSpec], index_overview: str, deps: str |
     deps_text = deps if isinstance(deps, str) else "\n".join(deps)
     enabled_ids = ", ".join(s.id for s in skills)
     discovery_guide = (
-        "## Phase 1 项目规则发现要求（`discovery_rules`）\n"
+        "## Phase 1 项目规则发现要求（`discovery_rules`）与闭源业务依赖检测（`missing_dependency_jars`）\n"
         "- 请通过 `fs.read_lines` / `fs.grep` / `q.symbol` 抽样少量代表文件，识别内置规则未覆盖的：\n"
         "  1. `frameworks`：识别出的框架/组件清单（如 `spring-boot`、`jfinal`、`solon`、`qlexpress`、`aviator`）；\n"
         "  2. `entry_annotations` / `entry_base_classes`：自定义路由注解（如 `@OpenApi`、`@Action`）或入口基类；\n"
@@ -117,6 +117,13 @@ def build_recon_prompt(skills: list[SkillSpec], index_overview: str, deps: str |
         f"`{enabled_ids}`）；\n"
         "  4. `extra_controls`：项目自定义鉴权/拦截器/安全基类；\n"
         "  5. `fallback_keywords`（可选）：按 `skill_id` 补充高信噪比正则关键词。\n"
+        "- **闭源/薄壳仓库依赖检测（`missing_dependency_jars`）**：\n"
+        "  若当前仓库仅为示例壳/启动壳（Java 源码极少、核心业务 Controller/Service/SQL 执行逻辑不在源码中），"
+        "而在 `pom.xml` / `build.gradle` / `libs.versions.toml` 依赖清单中声明了自研/商业/内部业务 Starter 或核心模块"
+        "（例如 `org.jeecgframework.jimureport:jimuchatbi-spring-boot4-starter`、`com.acme:biz-core` 等），"
+        "请将其精确坐标 `{group_id, artifact_id, version, reason}` 填入 `missing_dependency_jars`。"
+        "Phase 2 引擎会安全读取本地 `~/.m2`/`~/.gradle` 缓存或隔离拉取并反编译入库；"
+        "严禁填入 `org.springframework.*`、`jackson`、`slf4j`、`mysql-connector` 等通用第三方框架依赖。\n"
         "- **重要**：`discovery_rules` 会立即由静态索引引擎全库重索引并穷举所有调用点，因此无需手工枚举每个调用点；"
         "禁止输出 `java.lang.String`/`java.util.*`/通配符或 `get`/`toString` 等高噪音泛型方法。"
     )
@@ -151,10 +158,14 @@ def build_recon_audit_prompt(
         "1. 阅读下方《索引覆盖率异常报告》，优先使用 `fs.read_lines` / `q.symbol` / `q.callees` 抽查：\n"
         "   - 依赖存在但 0 命中的技能对应的业务类；\n"
         "   - 疑似入口类文件（0 识别入口）；\n"
-        "   - 高频未解析调用边中可能隐藏的自定义 Sink 或框架封装。\n"
+        "   - 高频未解析调用边中可能隐藏的自定义 Sink 或框架封装；\n"
+        "   - 已物化 Starter JAR 为空壳（类数极少）或声明了二级自研/商业传递子模块（如 `*-core`/`*-engine`/`*-service`），"
+        "或薄壳仓库尚未物化核心业务 Starter。\n"
         "2. 确认存在遗漏时：\n"
         "   - 若为单个或少量具体方法，将其精确符号写入 `extra_targets`（填写 `symbol`、`kind`、`skill_id`、`reason`）；\n"
-        "   - 若为通用框架模式或被 Phase 1 护栏拒绝的可修正规则，写入 `extra_rules`。\n"
+        "   - 若为通用框架模式或被 Phase 1 护栏拒绝的可修正规则，写入 `extra_rules`；\n"
+        "   - 若报告列出尚未物化的二级业务传递子模块或薄壳仓库核心业务 Starter，将其精确坐标 `{group_id, artifact_id, version, reason}` "
+        "写入 `missing_dependency_jars`（仅限非通用框架的业务/内部依赖）。\n"
         "3. `extra_targets[].symbol` 必须是快照中真实存在的方法/类符号，严禁编造。",
         wrap_untrusted_code("Phase 2 已应用的 discovery_rules", rules_text),
         wrap_untrusted_code("确定性索引覆盖率异常报告", coverage_report),

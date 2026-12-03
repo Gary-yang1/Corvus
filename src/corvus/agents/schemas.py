@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ..deps_fetcher import DependencyJarRequest
 from ..discovery import DiscoveryRules
 from ..models import ChallengeVerdict, EvidenceKind, Stance, UnitConclusion, UnitMode
 
@@ -115,12 +116,14 @@ class ReconOutput(_Out):
     active_references: dict[str, list[str]] = Field(default_factory=dict)   # skill_id -> references/*.md
     extra_targets: list[ExtraTarget] = Field(default_factory=list)
     discovery_rules: DiscoveryRules = Field(default_factory=DiscoveryRules)
+    missing_dependency_jars: list[DependencyJarRequest] = Field(default_factory=list)
     evidence: list[EvidenceItem] = Field(default_factory=list)
 
 
 class ReconAuditOutput(_Out):
     extra_targets: list[ExtraTarget] = Field(default_factory=list)
     extra_rules: DiscoveryRules = Field(default_factory=DiscoveryRules)
+    missing_dependency_jars: list[DependencyJarRequest] = Field(default_factory=list)
     coverage_notes: list[str] = Field(default_factory=list)
     evidence: list[EvidenceItem] = Field(default_factory=list)
 

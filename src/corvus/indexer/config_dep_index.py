@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import re
+import tomllib
 
 from lxml import etree
 import yaml
@@ -106,12 +107,108 @@ def _maven(index: _Index, path: Path, relative: str) -> None:
             _dependency(index, relative, node.sourceline, group, artifact, version)
 
 
-def _gradle(index: _Index, path: Path, relative: str) -> None:
+_GRADLE_VAR_DECL = re.compile(
+    r"""(?m)^\s*(?:(?:val|var|def|final|String)\s+)?(?:ext\.)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*['"](?P<val>[^'"\r\n]+)['"]"""
+)
+_GRADLE_INTERP = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_.-]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def _load_gradle_properties(paths: list[Path]) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for p in paths:
+        if p.name != "gradle.properties":
+            continue
+        try:
+            text = p.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", "!")):
+                continue
+            key, sep, val = line.partition("=")
+            if not sep:
+                key, sep, val = line.partition(":")
+            if sep and key.strip():
+                props[key.strip()] = val.strip()
+    return props
+
+
+def _gradle(index: _Index, path: Path, relative: str, gradle_props: dict[str, str] | None = None) -> None:
     source = path.read_text(encoding="utf-8", errors="replace")
     source = re.sub(r"/\*.*?\*/", lambda match: re.sub(r"[^\n]", " ", match[0]), source, flags=re.S)
+    vars_map = dict(gradle_props or {})
+    for vm in _GRADLE_VAR_DECL.finditer(source):
+        vars_map[vm.group("name")] = vm.group("val").strip()
+
+    def _expand_gradle(text: str) -> str:
+        return _GRADLE_INTERP.sub(
+            lambda m: vars_map.get(m.group(1) or m.group(2) or "", m.group(0)),
+            text,
+        )
+
     for match in _GRADLE_DEP.finditer(source):
         line = source.count("\n", 0, match.start("group")) + 1
-        _dependency(index, relative, line, match["group"], match["artifact"], match["version"])
+        version = _expand_gradle(match["version"]).strip()
+        _dependency(index, relative, line, match["group"], match["artifact"], version)
+
+
+def _gradle_version_catalog(index: _Index, path: Path, relative: str) -> None:
+    """Parse Gradle `libs.versions.toml` (`[versions]` + `[libraries]`) into `dep:` symbols."""
+    try:
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        data = tomllib.loads(raw_text)
+    except Exception:
+        return
+    versions_raw = data.get("versions")
+    versions: dict[str, str] = {}
+    if isinstance(versions_raw, dict):
+        for k, v in versions_raw.items():
+            if isinstance(v, str):
+                versions[k] = v.strip()
+            elif isinstance(v, dict):
+                val = v.get("strictly") or v.get("require") or v.get("prefer")
+                if isinstance(val, str):
+                    versions[k] = val.strip()
+
+    libraries = data.get("libraries")
+    if not isinstance(libraries, dict):
+        return
+    lines = raw_text.splitlines()
+
+    def _find_line(alias: str, token: str) -> int:
+        for i, ln in enumerate(lines, 1):
+            if alias in ln or (token and token in ln):
+                return i
+        return 1
+
+    for alias, entry in libraries.items():
+        group = artifact = version = ""
+        if isinstance(entry, str):
+            parts = entry.split(":")
+            if len(parts) >= 2:
+                group, artifact = parts[0].strip(), parts[1].strip()
+                version = parts[2].strip() if len(parts) >= 3 else ""
+        elif isinstance(entry, dict):
+            if isinstance(entry.get("module"), str) and ":" in entry["module"]:
+                group, _, artifact = entry["module"].partition(":")
+                group, artifact = group.strip(), artifact.strip()
+            else:
+                group = str(entry.get("group") or "").strip()
+                artifact = str(entry.get("name") or "").strip()
+            ver_field = entry.get("version")
+            if isinstance(ver_field, str):
+                version = ver_field.strip()
+            elif isinstance(ver_field, dict):
+                ref = ver_field.get("ref")
+                if isinstance(ref, str) and ref in versions:
+                    version = versions[ref]
+                else:
+                    val = ver_field.get("strictly") or ver_field.get("require") or ver_field.get("prefer")
+                    if isinstance(val, str):
+                        version = val.strip()
+        if group and artifact:
+            _dependency(index, relative, _find_line(alias, artifact), group, artifact, version)
 
 
 def _config(index: _Index, path: str, key: str, value: str, start: int, end: int) -> None:
@@ -242,14 +339,23 @@ def _web_xml(index: _Index, path: Path, relative: str) -> None:
             _config(index, relative, f"context-param.{name}", val, line, line)
 
 
-def index_config_dependencies(index: _Index, root: Path, paths: list[Path]) -> set[Path]:
+def index_config_dependencies(
+    index: _Index,
+    root: Path,
+    paths: list[Path],
+    *,
+    rel_paths: dict[Path, str] | None = None,
+) -> set[Path]:
     indexed = set()
+    gradle_props = _load_gradle_properties(paths)
     for path in paths:
-        relative = path.relative_to(root).as_posix()
+        relative = rel_paths[path] if (rel_paths and path in rel_paths) else path.relative_to(root).as_posix()
         if path.name == "pom.xml":
             _maven(index, path, relative)
         elif path.name in {"build.gradle", "build.gradle.kts"}:
-            _gradle(index, path, relative)
+            _gradle(index, path, relative, gradle_props=gradle_props)
+        elif path.name == "libs.versions.toml":
+            _gradle_version_catalog(index, path, relative)
         elif path.name.startswith(("application", "bootstrap")) and path.suffix in {".yml", ".yaml"}:
             _yaml_settings(index, path, relative)
         elif path.name.startswith(("application", "bootstrap")) and path.suffix == ".properties":

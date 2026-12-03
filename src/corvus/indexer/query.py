@@ -24,18 +24,54 @@ def build_index(
     src_root: Path,
     *,
     extra_rules: Any = None,
+    run_dir: Path | None = None,
+    include_decompiled: bool = True,
 ) -> IndexSummary:
-    """Index the immutable source snapshot belonging to this batch."""
+    """Index the immutable source snapshot and any materialized in-scope `decompiled/` files."""
     store.get_run(run_id)
     root = src_root.resolve(strict=True)
     if not root.is_dir():
         raise NotADirectoryError(root)
-    paths = sorted(path for path in root.rglob("*") if not path.is_symlink() and path.is_file())
-    java_paths = [path for path in paths if path.suffix == ".java"]
+    src_paths = sorted(path for path in root.rglob("*") if not path.is_symlink() and path.is_file())
+    rel_paths: dict[Path, str] = {p: p.relative_to(root).as_posix() for p in src_paths}
+    all_paths: list[Path] = list(src_paths)
+
+    if include_decompiled:
+        eff_run_dir = (
+            Path(run_dir).resolve()
+            if run_dir is not None
+            else (
+                store.db_path.parent.resolve()
+                if getattr(store, "db_path", None)
+                else (root.parent if root.name == "src" else None)
+            )
+        )
+        if eff_run_dir is not None:
+            decompiled_root = (eff_run_dir / "decompiled").resolve()
+            if decompiled_root.is_dir():
+                for rec in store.list_files():
+                    if not rec.in_scope or rec.origin != "decompiled":
+                        continue
+                    norm = rec.path.replace("\\", "/").lstrip("./")
+                    if not norm.startswith("decompiled/"):
+                        continue
+                    try:
+                        cand = (eff_run_dir / norm).resolve()
+                    except OSError:
+                        continue
+                    if cand.is_relative_to(decompiled_root) and not cand.is_symlink() and cand.is_file():
+                        if cand not in rel_paths:
+                            rel_paths[cand] = norm
+                            all_paths.append(cand)
+
+    all_paths.sort(key=lambda p: rel_paths[p])
+    java_paths = [path for path in all_paths if path.suffix == ".java"]
     index = _Index()
-    java = JavaIndex(index, root, java_paths, extra_rules=extra_rules)
-    mappers = index_mybatis(index, java, root, [path for path in paths if path.suffix == ".xml"])
-    settings = index_config_dependencies(index, root, paths)
+    java = JavaIndex(index, root, java_paths, extra_rules=extra_rules, rel_paths=rel_paths)
+    mappers = index_mybatis(
+        index, java, root, [path for path in all_paths if path.suffix == ".xml"], rel_paths=rel_paths,
+    )
+    settings = index_config_dependencies(index, root, all_paths, rel_paths=rel_paths)
     index_java_controls(index, java, extra_rules=extra_rules)
     java.write_calls()
 

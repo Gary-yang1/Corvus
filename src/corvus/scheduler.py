@@ -37,6 +37,7 @@ from .agents.schemas import (
     StepAnswer,
 )
 from .config import CorvusConfig
+from .deps_fetcher import MaterializeReport, materialize_dependency_jars
 from .discovery import (
     DiscoveryRules,
     analyze_coverage_anomalies,
@@ -78,6 +79,7 @@ from .prefilter import ClosureGraph, build_closure_graph, generate_and_prefilter
 from .scoring import compute_hypothesis_score, compute_path_key, compute_root_key
 from .store import BlackboardStore
 from .summaries import add_task_dependencies
+from .tools.decompiler import DecompilerAdapter
 from .tools.protocol import RunContext
 from .validator import (
     EvidenceInput,
@@ -210,6 +212,11 @@ class ReconRunSummary:
     retained_after: int = 0
     added_extra_targets: list[str] = field(default_factory=list)
     rejected_extra_targets: list[str] = field(default_factory=list)
+    materialized_jars: list[str] = field(default_factory=list)
+    materialized_jar_details: list[dict[str, Any]] = field(default_factory=list)
+    failed_dependency_jars: list[str] = field(default_factory=list)
+    rejected_dependency_jars: list[str] = field(default_factory=list)
+    dependency_gaps: list[str] = field(default_factory=list)
     rules_path: str | None = None
 
 
@@ -749,14 +756,6 @@ class BlackboardScheduler:
         entries = q_entries(self.store)
         sinks = q_sinks(self.store)
         filters = q_filters(self.store)
-        overview = "\n".join([
-            f"entries: {len(entries)}",
-            f"sinks: {len(sinks)}",
-            f"filters/controls: {len(filters)}",
-            *[f"  filter: {f.protocol_or_category} {f.symbol_id}" for f in filters[:30]],
-            *[f"  entry: {e.protocol_or_category} {e.symbol_id}" for e in entries[:30]],
-        ])
-        deps = [d.signature for d in q_deps(self.store)]
         files = [f.path for f in self.store.list_files()]
         if not files and self.src_root.is_dir():
             files = sorted(
@@ -764,6 +763,16 @@ class BlackboardScheduler:
                 for p in self.src_root.rglob("*")
                 if p.is_file() and not p.is_symlink()
             )
+        java_count = sum(1 for p in files if p.endswith(".java"))
+        overview = "\n".join([
+            f"java_files: {java_count} (total_files: {len(files)})",
+            f"entries: {len(entries)}",
+            f"sinks: {len(sinks)}",
+            f"filters/controls: {len(filters)}",
+            *[f"  filter: {f.protocol_or_category} {f.symbol_id}" for f in filters[:30]],
+            *[f"  entry: {e.protocol_or_category} {e.symbol_id}" for e in entries[:30]],
+        ])
+        deps = [d.signature for d in q_deps(self.store)]
         tree = "\n".join(files[:200])
         return overview, deps, tree
 
@@ -828,10 +837,12 @@ class BlackboardScheduler:
         merged_rules: DiscoveryRules,
         rejected_rules: list[str],
         *,
+        maven_mode: str | None = None,
+        decompiler_adapter: DecompilerAdapter | None = None,
         on_progress: Callable[[str], None] | None = None,
         on_stream: Callable[[str], None] | None = None,
-    ) -> tuple[DiscoveryRules, Path | None, bool, list[str], list[str]]:
-        """Phase 3: run `recon_audit` agent on coverage anomalies and incrementally update targets/units."""
+    ) -> tuple[DiscoveryRules, Path | None, bool, list[str], list[str], MaterializeReport]:
+        """Phase 3: run `recon_audit` agent on coverage anomalies and incrementally update deps/targets/units."""
         def _emit(msg: str) -> None:
             if on_progress is not None:
                 try:
@@ -850,7 +861,7 @@ class BlackboardScheduler:
         ))
         claimed = self._claim_next_task(self.store, (TaskType.recon,), role_override="recon_audit")
         if claimed is None:
-            return merged_rules, None, False, [], []
+            return merged_rules, None, False, [], [], MaterializeReport()
         task, db_no, logical_no, _ = claimed
         role = "recon_audit"
         model = self._model_for(role)
@@ -860,6 +871,7 @@ class BlackboardScheduler:
         reindexed = False
         added_targets: list[str] = []
         rejected_targets: list[str] = []
+        dep_report = MaterializeReport()
         try:
             _emit(f"Phase 3/3 · 覆盖率对账与盲区补漏 ({self._adapter_for(role).name})")
             prompt = build_recon_audit_prompt(
@@ -904,6 +916,27 @@ class BlackboardScheduler:
                             ev_id, producer="recon_audit", attempt_ref=f"{task.id}#{db_no}",
                         ))
 
+                if audit_parsed.missing_dependency_jars:
+                    dep_report = materialize_dependency_jars(
+                        self.store,
+                        self.run_id,
+                        self.run_dir,
+                        self.src_root,
+                        self.config,
+                        audit_parsed.missing_dependency_jars,
+                        mode_override=maven_mode,
+                        decompiler_adapter=decompiler_adapter,
+                        on_progress=on_progress,
+                    )
+                    if dep_report.materialized and audit_parsed.extra_rules.has_index_rules() and self.src_root.is_dir():
+                        _emit(f"Phase 3/3 · 索引 {len(dep_report.materialized)} 个新物化依赖 JAR...")
+                        build_index(
+                            self.store, self.run_id, self.src_root,
+                            extra_rules=merged_rules, run_dir=self.run_dir,
+                        )
+                        self._invalidate_closure_graph()
+                        reindexed = True
+
                 clean_extra, extra_rejected = validate_discovery_rules(
                     audit_parsed.extra_rules, self.store, self.skills, src_root=self.src_root,
                 )
@@ -916,17 +949,23 @@ class BlackboardScheduler:
                     or clean_extra.entry_base_classes
                     or clean_extra.extra_sinks
                     or clean_extra.extra_controls
+                    or (dep_report.materialized and not reindexed)
                 )
                 if audit_needs_reindex and self.src_root.is_dir():
-                    _emit(f"Phase 3/3 · 应用 {clean_extra.total_rules()} 条补充规则重索引...")
-                    build_index(self.store, self.run_id, self.src_root, extra_rules=merged_rules)
+                    _emit(
+                        f"Phase 3/3 · 重索引全库（+{len(dep_report.materialized)} 依赖 / +{clean_extra.total_rules()} 规则）..."
+                    )
+                    build_index(
+                        self.store, self.run_id, self.src_root,
+                        extra_rules=merged_rules, run_dir=self.run_dir,
+                    )
                     self._invalidate_closure_graph()
                     reindexed = True
 
                 added_targets, rejected_targets = self._persist_extra_targets(
                     audit_parsed.extra_targets, source="recon_audit",
                 )
-                if audit_needs_reindex or clean_extra.fallback_keywords or added_targets:
+                if reindexed or clean_extra.fallback_keywords or added_targets:
                     _emit("Phase 3/3 · 增量预筛补充审计单元...")
                     generate_and_prefilter_units(
                         self.store,
@@ -945,16 +984,20 @@ class BlackboardScheduler:
                     detail={
                         "detail": (
                             f"recon_audit added {len(added_targets)} target(s), "
-                            f"{clean_extra.total_rules()} extra rule(s)"
+                            f"{clean_extra.total_rules()} extra rule(s), "
+                            f"{len(dep_report.materialized)} dep jar(s)"
                         ),
                         "added_targets": added_targets,
                         "rejected_targets": rejected_targets,
+                        "materialized_jars": [
+                            f"{m.group_id}:{m.artifact_id}:{m.version}" for m in dep_report.materialized
+                        ],
                     },
                 )
             self._finish_attempt(
                 self.store, task.id, db_no, role, model, "succeeded",
                 idem_key=idem_key,
-                receipt=existing or f"recon_audit:{len(added_targets)}",
+                receipt=existing or f"recon_audit:{len(added_targets)}:{len(dep_report.materialized)}",
                 tokens_in=resp.tokens_in,
                 tokens_out=resp.tokens_out,
                 cost=resp.cost,
@@ -968,12 +1011,14 @@ class BlackboardScheduler:
             stop_hb.set()
             hb_thread.join(timeout=1.0)
             self.broker.revoke_attempt_token(token)
-        return merged_rules, rules_path, reindexed, added_targets, rejected_targets
+        return merged_rules, rules_path, reindexed, added_targets, rejected_targets, dep_report
 
     def run_recon(
         self,
         *,
         audit_coverage: bool = True,
+        maven_mode: str | None = None,
+        decompiler_adapter: DecompilerAdapter | None = None,
         on_progress: Callable[[str], None] | None = None,
         on_stream: Callable[[str], None] | None = None,
     ) -> ReconOutput:
@@ -1130,9 +1175,33 @@ class BlackboardScheduler:
             hb_thread.join(timeout=1.0)
             self.broker.revoke_attempt_token(token)
 
-        # ---- Phase 2: Deterministic guardrail validation + full re-index + incremental prefilter
-        _emit(f"Phase 2/3 · 校验 {parsed.discovery_rules.total_rules()} 条发现规则...")
+        # ---- Phase 2: Materialize missing business dependency JARs + validate rules + unified re-index
+        p2_dep_report = MaterializeReport()
+        reindexed = False
         existing_rules = load_discovery_rules(self.run_dir)
+        if parsed.missing_dependency_jars:
+            _emit(f"Phase 2/3 · 物化 {len(parsed.missing_dependency_jars)} 个缺失业务依赖 JAR...")
+            p2_dep_report = materialize_dependency_jars(
+                self.store,
+                self.run_id,
+                self.run_dir,
+                self.src_root,
+                self.config,
+                parsed.missing_dependency_jars,
+                mode_override=maven_mode,
+                decompiler_adapter=decompiler_adapter,
+                on_progress=on_progress,
+            )
+            if p2_dep_report.materialized and parsed.discovery_rules.has_index_rules() and self.src_root.is_dir():
+                _emit(f"Phase 2/3 · 索引 {len(p2_dep_report.materialized)} 个新物化依赖 JAR...")
+                build_index(
+                    self.store, self.run_id, self.src_root,
+                    extra_rules=existing_rules, run_dir=self.run_dir,
+                )
+                self._invalidate_closure_graph()
+                reindexed = True
+
+        _emit(f"Phase 2/3 · 校验 {parsed.discovery_rules.total_rules()} 条发现规则...")
         clean_rules, rejected_reasons = validate_discovery_rules(
             parsed.discovery_rules, self.store, self.skills, src_root=self.src_root,
         )
@@ -1146,11 +1215,16 @@ class BlackboardScheduler:
             or clean_rules.entry_base_classes
             or clean_rules.extra_sinks
             or clean_rules.extra_controls
+            or (p2_dep_report.materialized and not reindexed)
         )
-        reindexed = False
         if needs_reindex and self.src_root.is_dir():
-            _emit(f"Phase 2/3 · 应用 {clean_rules.total_rules()} 条规则重索引全库...")
-            build_index(self.store, self.run_id, self.src_root, extra_rules=merged_rules)
+            _emit(
+                f"Phase 2/3 · 重索引全库（+{len(p2_dep_report.materialized)} 依赖 / +{clean_rules.total_rules()} 规则）..."
+            )
+            build_index(
+                self.store, self.run_id, self.src_root,
+                extra_rules=merged_rules, run_dir=self.run_dir,
+            )
             self._invalidate_closure_graph()
             reindexed = True
 
@@ -1169,10 +1243,11 @@ class BlackboardScheduler:
         audit_executed = False
         all_added_targets = list(phase1_added_targets)
         all_rejected_targets = list(phase1_rejected_targets)
+        p3_dep_report = MaterializeReport()
         if audit_coverage:
             _emit("Phase 3/3 · 计算索引覆盖率异常报告...")
             anomalies = analyze_coverage_anomalies(
-                self.store, self.skills, rejected_rules=rejected_reasons,
+                self.store, self.skills, rejected_rules=rejected_reasons, run_dir=self.run_dir,
             )
             audit_adapter = self._adapter_for("recon_audit")
             skip_unscripted_mock = (
@@ -1181,18 +1256,29 @@ class BlackboardScheduler:
             )
             if anomalies.has_anomalies and not skip_unscripted_mock:
                 audit_executed = True
-                merged_rules, p3_rules_path, p3_reindexed, p3_added, p3_rejected = self._run_recon_audit_phase(
-                    anomalies.report_text,
-                    merged_rules,
-                    rejected_reasons,
-                    on_progress=on_progress,
-                    on_stream=on_stream,
+                merged_rules, p3_rules_path, p3_reindexed, p3_added, p3_rejected, p3_dep_report = (
+                    self._run_recon_audit_phase(
+                        anomalies.report_text,
+                        merged_rules,
+                        rejected_reasons,
+                        maven_mode=maven_mode,
+                        decompiler_adapter=decompiler_adapter,
+                        on_progress=on_progress,
+                        on_stream=on_stream,
+                    )
                 )
                 if p3_rules_path is not None:
                     rules_path = p3_rules_path
                 reindexed = reindexed or p3_reindexed
                 all_added_targets.extend(p3_added)
                 all_rejected_targets.extend(p3_rejected)
+
+        all_mat_infos = [*p2_dep_report.materialized, *p3_dep_report.materialized]
+        all_mat_coords = [f"{m.group_id}:{m.artifact_id}:{m.version}" for m in all_mat_infos]
+        all_mat_details = [m.to_dict() for m in all_mat_infos]
+        all_failed_deps = [*p2_dep_report.failed, *p3_dep_report.failed]
+        all_rejected_deps = [*p2_dep_report.rejected, *p3_dep_report.rejected]
+        all_dep_gaps = [*p2_dep_report.gaps_created, *p3_dep_report.gaps_created]
 
         units_after_list = self.store.list_units()
         retained_after = sum(
@@ -1219,6 +1305,11 @@ class BlackboardScheduler:
             retained_after=retained_after,
             added_extra_targets=all_added_targets,
             rejected_extra_targets=all_rejected_targets,
+            materialized_jars=all_mat_coords,
+            materialized_jar_details=all_mat_details,
+            failed_dependency_jars=all_failed_deps,
+            rejected_dependency_jars=all_rejected_deps,
+            dependency_gaps=all_dep_gaps,
             rules_path=str(rules_path) if rules_path is not None else None,
         )
 

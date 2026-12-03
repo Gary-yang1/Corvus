@@ -185,20 +185,27 @@ def _add_statement(
         )
 
 
-def index_mybatis(index: _Index, java: JavaIndex, root: Path, paths: list[Path]) -> set[Path]:
+def index_mybatis(
+    index: _Index,
+    java: JavaIndex,
+    root: Path,
+    paths: list[Path],
+    *,
+    rel_paths: dict[Path, str] | None = None,
+) -> set[Path]:
     fragments: dict[str, _Span] = {}
     documents: dict[Path, tuple[bytes, str, str, list[_Span]]] = {}
     for path in paths:
+        relative = rel_paths[path] if (rel_paths and path in rel_paths) else path.relative_to(root).as_posix()
         payload = path.read_bytes()
         try:
             document = etree.fromstring(payload, parser=xml_parser())
         except etree.XMLSyntaxError as error:
-            if path.name.endswith("Mapper.xml"):
+            if path.name.endswith("Mapper.xml") and not relative.startswith("decompiled/"):
                 raise ValueError(f"{path}: invalid MyBatis XML") from error
             continue
         if etree.QName(document).localname != "mapper" or not document.get("namespace"):
             continue
-        relative = path.relative_to(root).as_posix()
         namespace = document.get("namespace")
         encoding = document.getroottree().docinfo.encoding
         if encoding.lower() not in {"utf-8", "ascii", "us-ascii"}:

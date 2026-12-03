@@ -732,7 +732,11 @@ def _fallback_scan_sink_skill(
         methods = methods_by_path.get(rel_path)
         if not methods:
             continue
-        full_path = src_root / rel_path
+        if rel_path.startswith("decompiled/"):
+            run_dir_cand = store.db_path.parent if getattr(store, "db_path", None) else src_root.parent
+            full_path = run_dir_cand / rel_path
+        else:
+            full_path = src_root / rel_path
         if not full_path.is_file():
             continue
         try:

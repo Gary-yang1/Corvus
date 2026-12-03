@@ -539,7 +539,15 @@ class _Call:
 
 
 class JavaIndex:
-    def __init__(self, index: _Index, root: Path, paths: list[Path], *, extra_rules: Any = None):
+    def __init__(
+        self,
+        index: _Index,
+        root: Path,
+        paths: list[Path],
+        *,
+        extra_rules: Any = None,
+        rel_paths: dict[Path, str] | None = None,
+    ):
         self.index = index
         self.extra_rules = extra_rules
         self.sinks: dict[tuple[str, str], str] = dict(_SINKS)
@@ -583,7 +591,8 @@ class JavaIndex:
         parser = Parser(_JAVA)
         for path in paths:
             tree = parser.parse(path.read_bytes())
-            source = self._source(path.relative_to(root).as_posix(), tree.root_node)
+            rel = rel_paths[path] if (rel_paths and path in rel_paths) else path.relative_to(root).as_posix()
+            source = self._source(rel, tree.root_node)
             self._collect_classes(source, source.root)
         for cls in self.classes.values():
             self._declare(cls)

@@ -36,8 +36,10 @@ from rich.table import Column, Table
 from . import __version__
 from .agents import AgentRequest, MockAgentAdapter, make_adapter
 from .agents.base import compact_single_line, effective_cli_model, format_tool_call_brief
-from .config import (ArtifactConfig, CorvusConfig, apply_jdk_choice, default_config, detect_jdk_version,
-                     discover_local_jdks, load_config, normalize_jdk_home, resolve_jdk, save_config)
+from .config import (MAVEN_MODES, ArtifactConfig, CorvusConfig, apply_jdk_choice, apply_maven_choice,
+                     default_config, detect_jdk_version, detect_maven_version, discover_local_jdks,
+                     discover_local_mavens, load_config, normalize_jdk_home, normalize_maven_bin, resolve_jdk,
+                     resolve_maven, save_config)
 from .models import AuditRun, Convention, Project, RunStatus, UnitStatus
 from .skills import builtin_skills_dir
 from .store import BlackboardStore
@@ -205,6 +207,11 @@ def init(
     include_libs: Optional[list[str]] = typer.Option(None, "--include-lib",
                                                      help="Archive mode: also decompile nested BOOT-INF/lib or WEB-INF/lib jars matching glob (repeatable)"),
     jdk: Optional[str] = typer.Option(None, "--jdk", help="Target JDK home path, named profile, or version (e.g. 8, 17, /path/to/jdk)"),
+    mvn: Optional[str] = typer.Option(None, "--mvn", help="Local Maven binary path, MAVEN_HOME dir, or named profile"),
+    maven_settings: Optional[Path] = typer.Option(None, "--maven-settings", exists=True, dir_okay=False,
+                                                  help="Optional Maven settings.xml path (private repos / mirrors)"),
+    maven_mode: Optional[str] = typer.Option(None, "--maven-mode",
+                                             help="Dependency JAR materialization mode: download | local_only | disabled"),
     base: Optional[str] = typer.Option(None, help="Baseline run dir (or 'latest') for incremental audit"),
     workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Workspace dir (default ./.corvus)"),
     custom_dir: Optional[Path] = typer.Option(None, help="Custom SKILL.md directory"),
@@ -249,7 +256,7 @@ def init(
     selected = list(_skills_source(str(custom_dir) if custom_dir else None, enabled=skills or None).values())
 
     cfg = default_config(repo=str(target_path), commit=commit or "", skills=[f"{s.id}@{s.version}" for s in selected],
-                         base_run=str(base_dir) if base_dir else None, jdk=jdk)
+                         base_run=str(base_dir) if base_dir else None, jdk=jdk, maven=mvn)
     if custom_dir:
         cfg.skills.custom_dir = str(custom_dir)
     seed_cfg_path = config_file or (target_path / "corvus.yaml" if not is_archive and (target_path / "corvus.yaml").is_file() else None)
@@ -257,6 +264,26 @@ def init(
         seed_cfg = load_config(seed_cfg_path)
         if seed_cfg.targets.include:
             cfg.targets.include = list(seed_cfg.targets.include)
+        if jdk is None and (seed_cfg.jdk.home or seed_cfg.jdk.active or seed_cfg.jdk.version or seed_cfg.jdk.profiles):
+            cfg.jdk = seed_cfg.jdk.model_copy(deep=True)
+        if (
+            seed_cfg.maven.bin or seed_cfg.maven.home or seed_cfg.maven.settings
+            or seed_cfg.maven.local_repo or seed_cfg.maven.gradle_cache
+            or seed_cfg.maven.active or seed_cfg.maven.profiles
+            or seed_cfg.maven.mode != "download" or seed_cfg.maven.max_auto_jars != 5
+        ):
+            cfg.maven = seed_cfg.maven.model_copy(deep=True)
+            if mvn:
+                apply_maven_choice(cfg, mvn)
+        if "decompiler" in seed_cfg.tools and "decompiler" not in cfg.tools:
+            cfg.tools["decompiler"] = dict(seed_cfg.tools["decompiler"])
+    if maven_settings is not None:
+        cfg.maven.settings = str(maven_settings.resolve())
+    if maven_mode is not None:
+        norm_mode = maven_mode.strip().lower()
+        if norm_mode not in MAVEN_MODES:
+            _fail(f"invalid --maven-mode {maven_mode!r} (expected one of {', '.join(MAVEN_MODES)})")
+        cfg.maven.mode = norm_mode
 
     decompiler_cfg = dict(cfg.tools.get("decompiler", {}))
     if decompiler is not None:
@@ -293,6 +320,7 @@ def init(
 
     try:
         resolved_jdk = resolve_jdk(cfg)
+        resolved_maven = resolve_maven(cfg)
     except ValueError as exc:
         _fail(str(exc))
 
@@ -377,15 +405,73 @@ def init(
                                             javap=resolved_jdk.javap)
                     registered_artifacts.append(art)
                 if registered_artifacts:
-                    prep = decompiler_adapter.prepare(RunContext(store, run_id, run_dir / "src", run_dir))
-                    decompile_note = prep.detail
+                    from .deps_fetcher import decompile_artifact_into_run, load_materialized_deps, save_materialized_deps
+                    engine_ready = False
+                    try:
+                        decompiler_adapter._engine(normalized_engine)
+                        engine_ready = True
+                    except ValueError:
+                        engine_ready = False
+                    if engine_ready:
+                        total_java = 0
+                        total_res = 0
+                        failed_decompile = 0
+                        mat_records = load_materialized_deps(run_dir)
+                        for art in registered_artifacts:
+                            try:
+                                coord = art.dependencies[0] if art.dependencies else {}
+                                info = decompile_artifact_into_run(
+                                    store,
+                                    run_dir,
+                                    art,
+                                    decompiler_adapter,
+                                    engine=normalized_engine,
+                                    group_id=str(coord.get("group_id") or coord.get("groupId") or ""),
+                                    artifact_id=str(
+                                        coord.get("artifact_id") or coord.get("artifactId") or Path(art.filename).stem
+                                    ),
+                                    version=str(coord.get("version") or ""),
+                                    source="manual_artifact",
+                                    reason="provided via init --artifact",
+                                )
+                                total_java += info.decompiled_java_files
+                                total_res += info.resource_files
+                                mat_records.append(info.to_dict())
+                            except Exception:
+                                failed_decompile += 1
+                        if mat_records:
+                            save_materialized_deps(run_dir, mat_records)
+                        if total_java or total_res:
+                            decompile_note = f"{total_java} class file(s) decompiled, {total_res} resource(s)"
+                            if failed_decompile:
+                                decompile_note += f" ({failed_decompile} artifact(s) fallback)"
+                        else:
+                            prep = decompiler_adapter.prepare(RunContext(store, run_id, run_dir / "src", run_dir))
+                            decompile_note = prep.detail
+                    else:
+                        prep = decompiler_adapter.prepare(RunContext(store, run_id, run_dir / "src", run_dir))
+                        decompile_note = prep.detail
 
-            summary = build_index(store, run_id, run_dir / "src")
+            summary = build_index(store, run_id, run_dir / "src", run_dir=run_dir)
             if cfg.targets.include:
                 apply_user_targets(store, cfg.targets.include, {s.id: s for s in frozen})
             units = generate_and_prefilter_units(
                 store, run_id, frozen, closure_depth=cfg.prefilter.closure_depth, src_root=run_dir / "src",
             )
+            thin_repo_starters: list[str] = []
+            if not is_archive and not registered_artifacts:
+                from .deps_fetcher import is_generic_framework_group
+                from .indexer.query import q_deps
+                java_file_count = sum(1 for f in files if f.in_scope and f.path.endswith(".java"))
+                if java_file_count <= 25:
+                    for dep_sym in q_deps(store):
+                        g = str(dep_sym.details.get("group_id") or "")
+                        a = str(dep_sym.details.get("artifact_id") or "")
+                        if not g or not a or is_generic_framework_group(g):
+                            continue
+                        low_a = a.lower()
+                        if any(tok in low_a for tok in ("starter", "core", "sdk", "module", "plugin", "engine", "bi")):
+                            thin_repo_starters.append(dep_sym.signature)
             inherited = None
             if base_dir:
                 from .incremental import apply_incremental_inheritance
@@ -414,12 +500,25 @@ def init(
     if jdk or resolved_jdk.home is not None:
         jdk_ver = detect_jdk_version(resolved_jdk.java, home=resolved_jdk.home) or resolved_jdk.version or "unknown"
         console.print(f"  jdk: {jdk_ver} · {resolved_jdk.home or resolved_jdk.java} ({resolved_jdk.source})")
+    if mvn or maven_settings or maven_mode or cfg.maven.bin or cfg.maven.home or cfg.maven.active:
+        mvn_ver = detect_maven_version(resolved_maven.bin, java_home=resolved_jdk.home) or "unknown"
+        console.print(f"  maven: {mvn_ver} · {resolved_maven.bin} · mode={resolved_maven.mode} ({resolved_maven.source})")
     if registered_artifacts:
         console.print(f"  artifacts: {len(registered_artifacts)} registered · {decompile_note}")
     if archive_stats is not None and archive_stats.own_classes == 0 and archive_stats.included_lib_jars == 0:
         console.print(
             "  [yellow]warning:[/yellow] 0 own classes found in archive class roots; "
             "if business classes live in BOOT-INF/lib or WEB-INF/lib, re-run with --include-lib '<pattern>.jar'"
+        )
+    if thin_repo_starters:
+        sample_deps = ", ".join(thin_repo_starters[:4])
+        if len(thin_repo_starters) > 4:
+            sample_deps += f" (+{len(thin_repo_starters) - 4} more)"
+        console.print(
+            f"  [yellow]tip:[/yellow] thin wrapper repo detected with business/starter dep(s): {sample_deps}; "
+            "run `corvus recon` (auto-fetches/decompiles via maven.mode="
+            f"{resolved_maven.mode}) or pass `--artifact <jar>`",
+            soft_wrap=True,
         )
     console.print(f"  index: {summary.symbols} symbols · {summary.edges} edges · {summary.targets} targets")
     console.print(f"  prefilter: {len(units)} units · {retained} retained · {len(units) - retained} excluded")
@@ -607,9 +706,27 @@ def recon(
     adapter: str = typer.Option("mock", help="mock | claude | codex"),
     model: Optional[str] = typer.Option(None, "--model", help="Override model for --adapter (empty = CLI default)"),
     no_audit: bool = typer.Option(False, "--no-audit", help="Skip Phase 3 coverage anomaly audit"),
+    maven_mode: Optional[str] = typer.Option(
+        None,
+        "--maven-mode",
+        help="Override maven.mode for missing business dependency JARs: download | local_only | disabled",
+    ),
+    no_fetch_deps: bool = typer.Option(
+        False,
+        "--no-fetch-deps",
+        help="Disable automatic dependency JAR resolution/download during recon (same as --maven-mode disabled)",
+    ),
     workspace: Optional[Path] = WorkspaceOpt,
 ):
     """Run the 3-stage Recon agent: tech stack & discovery rules -> re-index -> coverage audit."""
+    eff_maven_mode: str | None = None
+    if no_fetch_deps:
+        eff_maven_mode = "disabled"
+    elif maven_mode is not None:
+        norm = maven_mode.strip().lower()
+        if norm not in MAVEN_MODES:
+            _fail(f"invalid --maven-mode {maven_mode!r} (expected one of {', '.join(MAVEN_MODES)})")
+        eff_maven_mode = norm
     with _open(workspace) as ws:
         sched = _scheduler(ws, adapter, "mock", model=model, challenge=False)
         baseline_row = ws.store.conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM tool_calls").fetchone()
@@ -661,6 +778,7 @@ def recon(
             try:
                 out = sched.run_recon(
                     audit_coverage=not no_audit,
+                    maven_mode=eff_maven_mode,
                     on_progress=_on_progress,
                     on_stream=_on_stream,
                 )
@@ -689,6 +807,27 @@ def recon(
                 f"units {summary.units_before} → {summary.units_after} "
                 f"(retained {summary.retained_before} → {summary.retained_after})"
             )
+            if summary.materialized_jar_details:
+                items = [
+                    f"{d['group_id']}:{d['artifact_id']}:{d['version']} "
+                    f"({d['source']}, {d['decompiled_java_files']} classes)"
+                    for d in summary.materialized_jar_details
+                ]
+                console.print(
+                    f"  deps materialized ({len(items)}): {'; '.join(items)}",
+                    soft_wrap=True,
+                )
+            if summary.rejected_dependency_jars:
+                console.print(
+                    f"  [yellow]deps guardrail rejected {len(summary.rejected_dependency_jars)} request(s)[/yellow]"
+                )
+            if summary.failed_dependency_jars:
+                console.print(
+                    f"  [yellow]deps warning ({len(summary.failed_dependency_jars)} failed → "
+                    f"{len(summary.dependency_gaps)} missing_artifact gap(s)):[/yellow] "
+                    f"{'; '.join(summary.failed_dependency_jars[:3])}",
+                    soft_wrap=True,
+                )
             if summary.rules_path:
                 console.print(f"  rules saved: {summary.rules_path}", soft_wrap=True)
             if summary.added_extra_targets:
@@ -1435,9 +1574,115 @@ def tools_jdk(
         console.print(dtab)
 
 
+@tools_app.command("mvn")
+def tools_mvn(
+    target: Optional[str] = typer.Argument(None, help="Maven binary path, MAVEN_HOME dir, or named profile to activate"),
+    add_profile: Optional[list[str]] = typer.Option(None, "--add-profile", metavar="NAME=PATH",
+                                                    help="Register a named Maven profile into corvus.yaml"),
+    settings: Optional[Path] = typer.Option(None, "--settings", dir_okay=False,
+                                            help="Set Maven settings.xml path in corvus.yaml"),
+    local_repo: Optional[Path] = typer.Option(None, "--local-repo",
+                                              help="Set local Maven repository path (default ~/.m2/repository)"),
+    gradle_cache: Optional[Path] = typer.Option(None, "--gradle-cache",
+                                                help="Set local Gradle modules cache path"),
+    mode: Optional[str] = typer.Option(None, "--mode",
+                                       help="Set dependency JAR materialization mode: download | local_only | disabled"),
+    max_auto_jars: Optional[int] = typer.Option(None, "--max-auto-jars", min=0,
+                                                help="Max dependency JARs auto-materialized during recon"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Inspect, register, or switch Maven & local dependency cache settings for a run."""
+    cfg_path: Path | None = None
+    if workspace is not None:
+        cfg_path = resolve_run_dir(workspace) / "corvus.yaml"
+    elif (Path.cwd() / "corvus.yaml").is_file():
+        cfg_path = Path.cwd() / "corvus.yaml"
+    elif (DEFAULT_WORKSPACE / "current").is_file():
+        cfg_path = resolve_run_dir(DEFAULT_WORKSPACE) / "corvus.yaml"
+
+    cfg = load_config(cfg_path) if cfg_path is not None else CorvusConfig()
+    dirty = False
+    for item in add_profile or []:
+        name, sep, raw_path = item.partition("=")
+        if not sep or not name.strip() or not raw_path.strip():
+            _fail(f"--add-profile expects NAME=PATH, got {item!r}")
+        mvn_bin, _ = normalize_maven_bin(raw_path.strip())
+        cfg.maven.profiles[name.strip()] = mvn_bin
+        dirty = True
+    if target is not None:
+        try:
+            apply_maven_choice(cfg, target)
+        except ValueError as exc:
+            _fail(str(exc))
+        dirty = True
+    if settings is not None:
+        cfg.maven.settings = str(settings.expanduser().resolve())
+        dirty = True
+    if local_repo is not None:
+        cfg.maven.local_repo = str(local_repo.expanduser().resolve())
+        dirty = True
+    if gradle_cache is not None:
+        cfg.maven.gradle_cache = str(gradle_cache.expanduser().resolve())
+        dirty = True
+    if mode is not None:
+        norm_mode = mode.strip().lower()
+        if norm_mode not in MAVEN_MODES:
+            _fail(f"invalid --mode {mode!r} (expected one of {', '.join(MAVEN_MODES)})")
+        cfg.maven.mode = norm_mode
+        dirty = True
+    if max_auto_jars is not None:
+        cfg.maven.max_auto_jars = int(max_auto_jars)
+        dirty = True
+
+    if dirty:
+        if cfg_path is None:
+            _fail("no corvus.yaml found to save Maven config; pass --workspace or run `corvus init` first")
+        save_config(cfg, cfg_path)
+
+    try:
+        resolved = resolve_maven(cfg)
+        jdk_res = resolve_jdk(cfg)
+    except ValueError as exc:
+        _fail(str(exc))
+
+    def _dir_status(p: Path) -> str:
+        try:
+            return "exists" if p.is_dir() else "missing"
+        except OSError:
+            return "unreadable"
+
+    mvn_exec = resolved.bin if Path(resolved.bin).is_file() else shutil.which(resolved.bin)
+    detected = detect_maven_version(mvn_exec, java_home=jdk_res.home) if mvn_exec else None
+    table = Table("field", "value", title="corvus Maven / Dependency Cache")
+    table.columns[1].overflow = "fold"
+    table.add_row("source", escape(resolved.source))
+    table.add_row("bin", escape(mvn_exec or f"not found ({resolved.bin})"))
+    table.add_row("version", escape(detected or "not detected"))
+    table.add_row("mode", f"{resolved.mode} (max_auto_jars={resolved.max_auto_jars})")
+    table.add_row("settings", escape(str(resolved.settings)) if resolved.settings else "(none)")
+    table.add_row("local_repo", escape(f"{resolved.local_repo} ({_dir_status(resolved.local_repo)})"))
+    table.add_row("gradle_cache", escape(f"{resolved.gradle_cache} ({_dir_status(resolved.gradle_cache)})"))
+    console.print(table)
+
+    if cfg.maven.profiles:
+        ptab = Table("profile", "config", "active", title="configured maven.profiles")
+        ptab.columns[1].overflow = "fold"
+        for name, val in sorted(cfg.maven.profiles.items()):
+            ptab.add_row(name, str(val), "✓" if cfg.maven.active == name else "")
+        console.print(ptab)
+
+    discovered = discover_local_mavens()
+    if discovered:
+        dtab = Table("name", "bin", title="discovered local Maven binaries")
+        dtab.columns[1].overflow = "fold"
+        for name, path in discovered.items():
+            dtab.add_row(name, str(path))
+        console.print(dtab)
+
+
 @tools_app.command("doctor")
 def tools_doctor(workspace: Optional[Path] = WorkspaceOpt):
-    """Check external tools (git, claude, codex, configured JDK, decompilers)."""
+    """Check external tools (git, claude, codex, configured JDK, Maven, decompilers)."""
     from .tools import DecompilerAdapter
     cfg = CorvusConfig()
     if workspace is not None:
@@ -1453,6 +1698,13 @@ def tools_doctor(workspace: Optional[Path] = WorkspaceOpt):
         resolved = None
         jdk_err = str(exc)
 
+    try:
+        resolved_mvn = resolve_maven(cfg)
+        mvn_err = None
+    except ValueError as exc:
+        resolved_mvn = None
+        mvn_err = str(exc)
+
     decompiler = DecompilerAdapter.from_config(cfg).doctor() if jdk_err is None else None
 
     table = Table("tool", "status", "path / detail", title="corvus tools doctor")
@@ -1467,6 +1719,20 @@ def tools_doctor(workspace: Optional[Path] = WorkspaceOpt):
         detected = detect_jdk_version(java_path, home=resolved.home) if java_path else None
         jdk_detail = f"{resolved.home or java_path or 'not found'}" + (f" · version {detected}" if detected else "") + f" ({resolved.source})"
         table.add_row("jdk", "✓" if java_path else "– optional", jdk_detail)
+    if mvn_err is not None:
+        table.add_row("maven", "✗ invalid", mvn_err)
+    else:
+        assert resolved_mvn is not None
+        mvn_exec = resolved_mvn.bin if Path(resolved_mvn.bin).is_file() else shutil.which(resolved_mvn.bin)
+        mvn_ver = detect_maven_version(mvn_exec, java_home=resolved.home if resolved else None) if mvn_exec else None
+        mvn_detail = (
+            f"{mvn_exec or 'not found'}"
+            + (f" · version {mvn_ver}" if mvn_ver else "")
+            + f" · mode={resolved_mvn.mode} · m2={resolved_mvn.local_repo}"
+            + (f" · settings={resolved_mvn.settings}" if resolved_mvn.settings else "")
+            + f" ({resolved_mvn.source})"
+        )
+        table.add_row("maven", "✓" if mvn_exec else "– optional", escape(mvn_detail))
     if decompiler is not None:
         table.add_row("decompiler", "✓" if decompiler.available else "– optional", decompiler.detail)
     for name, required in (("git", True), ("claude", False), ("codex", False)):
