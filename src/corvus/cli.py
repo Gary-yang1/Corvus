@@ -615,6 +615,9 @@ def _frozen_skills(lock: dict):
 def plan(
     skills: Optional[list[str]] = typer.Option(None, "--skills", help=_SKILLS_HELP),
     no_summaries: bool = typer.Option(False, "--no-summaries", help="Estimate plan with hot-method summaries disabled"),
+    max_tokens: Optional[int] = typer.Option(
+        None, "--max-tokens", min=0, help="Override budget.max_tokens for this estimate (0 = unlimited)",
+    ),
     workspace: Optional[Path] = WorkspaceOpt,
 ):
     """Per-role token p50/p90 and cost estimate (supports --skills batch/group filtering)."""
@@ -630,6 +633,8 @@ def plan(
         cfg = ws.config.model_copy(deep=True)
         if no_summaries:
             cfg.summaries.enabled = False
+        if max_tokens is not None:
+            cfg.budget["max_tokens"] = max(0, int(max_tokens))
         estimate = build_plan(ws.store, ws.run_id, cfg, list(chosen.values()),
                               hot_threshold=cfg.summaries.hot_threshold)
         console.print(format_plan_table(estimate), markup=False, highlight=False)
@@ -1134,6 +1139,7 @@ def _scheduler(
     selected_skills: dict[str, Any] | None = None,
     summaries_enabled: bool | None = None,
     concurrency: int | None = None,
+    max_tokens: int | None = None,
 ):
     from .challenge import make_challenge_handler, make_ranker_handler
     from .scheduler import BlackboardScheduler
@@ -1147,6 +1153,8 @@ def _scheduler(
         cfg.summaries.enabled = summaries_enabled
     if concurrency is not None:
         cfg.concurrency["agents"] = max(1, int(concurrency))
+    if max_tokens is not None:
+        cfg.budget["max_tokens"] = max(0, int(max_tokens))
     ranker_model = cfg.agents["ranker"].model if "ranker" in cfg.agents else ""
     summary_model = cfg.agents["summarize"].model if "summarize" in cfg.agents else ""
     challenge_cfg = cfg.agents.get("challenge")
@@ -1181,6 +1189,12 @@ def run(
     skills: Optional[list[str]] = typer.Option(None, "--skills", help=_SKILLS_HELP),
     no_summaries: bool = typer.Option(False, "--no-summaries", help="Skip hot-method summaries and go straight to analyze"),
     concurrency: Optional[int] = typer.Option(None, "--concurrency", "-j", min=1, help="Parallel agent worker count"),
+    max_tokens: Optional[int] = typer.Option(
+        None, "--max-tokens", min=0, help="Override runtime budget.max_tokens for this run (0 = unlimited)",
+    ),
+    retry_skipped: bool = typer.Option(
+        False, "--retry-skipped", help="Re-queue skipped_budget units and cancelled tasks for selected skills",
+    ),
     accept_plan: bool = typer.Option(False, "--accept-plan", help="Accept an over-budget plan"),
     resume: bool = typer.Option(False, "--resume", help="Recover stale attempts and continue"),
     no_challenge: bool = typer.Option(False, "--no-challenge", help="Skip the blind Challenge stage"),
@@ -1203,6 +1217,9 @@ def run(
                 f"  skills batch ({len(chosen_skills)}/{len(all_skills)}): {', '.join(chosen_skills)}",
                 soft_wrap=True,
             )
+        if max_tokens is not None:
+            budget_label = "unlimited" if max_tokens == 0 else f"{max_tokens:,} tokens"
+            console.print(f"  budget override: max_tokens={budget_label}")
         if adapter == "mock":
             console.print("[dim]mock demo agent: quotes snapshot code along each chain; not a real analysis[/dim]")
         if eff_summaries:
@@ -1216,7 +1233,13 @@ def run(
             selected_skills=chosen_skills,
             summaries_enabled=eff_summaries,
             concurrency=concurrency,
+            max_tokens=max_tokens,
         )
+        if retry_skipped:
+            revived_units, revived_tasks = sched.requeue_skipped_budget()
+            console.print(
+                f"retry-skipped: {revived_units} skipped_budget unit(s) and {revived_tasks} cancelled task(s) re-queued"
+            )
         if resume:
             recovered = sched.recover_stale_attempts()
             console.print(f"resume: {len(recovered)} stale attempt(s) recovered")
@@ -1244,7 +1267,22 @@ def run(
                 watcher.join()
         if isinstance(summary, GateBlockedError):
             _fail(str(summary), code=2)
-        console.print(f"[green]✓[/green] run finished: {_summary_text(summary)}")
+        if summary.budget_wind_down or summary.budget_exhausted:
+            phase = "100% exhausted" if summary.budget_exhausted else "80% wind-down"
+            eff_max = sched._budget_max_tokens(ws.store)
+            console.print(f"[yellow]⚠[/yellow] run finished (budget {phase}): {_summary_text(summary)}")
+            budget_detail = (
+                f"{summary.tokens_used:,} / {eff_max:,} tokens"
+                if eff_max > 0 else f"{summary.tokens_used:,} tokens / time limit"
+            )
+            console.print(
+                f"[yellow]budget limit reached ({budget_detail}):[/yellow] "
+                f"{summary.units_skipped_budget} unit(s) marked skipped_budget. "
+                "Re-run with `--retry-skipped --max-tokens 0` (or a higher `--max-tokens`) to continue.",
+                soft_wrap=True,
+            )
+        else:
+            console.print(f"[green]✓[/green] run finished: {_summary_text(summary)}")
         _print_status(ws)
 
 
@@ -1407,20 +1445,33 @@ def _print_status(ws: Workspace) -> None:
     all_units = store.list_units()
     applicable = [u for u in all_units if u.applicable and u.status != UnitStatus.not_applicable]
     done = [u for u in applicable if u.status in (UnitStatus.complete, UnitStatus.inherited)]
-    table = Table("skill", "units", "retained", "complete", "partial", "pending", "verified_safe", "has_hypothesis",
-                  title=f"{ws.run_id} · status {run.status}")
+    skipped_total = sum(1 for u in applicable if u.status == UnitStatus.skipped_budget)
+    cols = ["skill", "units", "retained", "complete", "partial", "pending"]
+    if skipped_total > 0:
+        cols.append("skipped")
+    cols.extend(["verified_safe", "has_hypothesis"])
+    table = Table(*cols, title=f"{ws.run_id} · status {run.status}")
     for sid in sorted({u.skill_id for u in all_units}):
         us = [u for u in all_units if u.skill_id == sid]
         count = lambda pred: str(sum(1 for u in us if pred(u)))          # noqa: E731
-        table.add_row(sid, str(len(us)), count(lambda u: u.applicable and u.status != UnitStatus.not_applicable),
-                      count(lambda u: u.status == UnitStatus.complete), count(lambda u: u.status == UnitStatus.partial),
-                      count(lambda u: u.status in (UnitStatus.pending, UnitStatus.in_progress)),
-                      count(lambda u: u.conclusion == "verified_safe"), count(lambda u: u.conclusion == "has_hypothesis"))
+        row = [
+            sid, str(len(us)), count(lambda u: u.applicable and u.status != UnitStatus.not_applicable),
+            count(lambda u: u.status == UnitStatus.complete), count(lambda u: u.status == UnitStatus.partial),
+            count(lambda u: u.status in (UnitStatus.pending, UnitStatus.in_progress)),
+        ]
+        if skipped_total > 0:
+            row.append(count(lambda u: u.status == UnitStatus.skipped_budget))
+        row.extend([
+            count(lambda u: u.conclusion == "verified_safe"),
+            count(lambda u: u.conclusion == "has_hypothesis"),
+        ])
+        table.add_row(*row)
     console.print(table)
     queue = get_review_queue(store, ws.run_id)
     findings = sync_findings(store, ws.run_id) if store.list_reviews() else []
     coverage = len(done) / len(applicable) if applicable else 1.0
-    console.print(f"coverage {coverage:.0%} ({len(done)}/{len(applicable)} retained units complete) · "
+    skipped_suffix = f" · skipped_budget {skipped_total}" if skipped_total > 0 else ""
+    console.print(f"coverage {coverage:.0%} ({len(done)}/{len(applicable)} retained units complete{skipped_suffix}) · "
                   f"hypotheses {len(store.list_hypotheses())} · pending review {len(queue)} · "
                   f"effective findings {len(findings)} · review revision {store.current_revision()}")
     for f in findings:

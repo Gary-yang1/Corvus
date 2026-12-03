@@ -800,6 +800,49 @@ class BlackboardScheduler:
             recovered.append(task.id)
         return recovered
 
+    def requeue_skipped_budget(self) -> tuple[int, int]:
+        """Revive `skipped_budget` units and `cancelled` tasks scoped to `self.skills`.
+
+        Skips cancelled `summarize` tasks when summaries are disabled (`self.summary_handler is None`)
+        and cancelled `challenge` tasks when challenge is disabled (`self.challenge_handler is None`),
+        and never revives cancelled tasks whose unit is already in a terminal non-skipped state.
+        """
+        units_by_id = {u.id: u for u in self.store.list_units()}
+        revived_units = 0
+        revived_tasks = 0
+        with self.store.transaction(immediate=True):
+            for unit in units_by_id.values():
+                if unit.applicable and unit.status == UnitStatus.skipped_budget and unit.skill_id in self.skills:
+                    self.store.update_unit_state(unit.id, UnitStatus.pending, reason="")
+                    unit.status = UnitStatus.pending
+                    revived_units += 1
+
+            for task in self.store.list_tasks(status=TaskStatus.cancelled):
+                sk = self._task_skill_id(self.store, task)
+                if sk is None or sk not in self.skills:
+                    continue
+                if task.type == TaskType.summarize and self.summary_handler is None:
+                    continue
+                if task.type == TaskType.challenge and self.challenge_handler is None:
+                    continue
+                if task.unit_id:
+                    unit = units_by_id.get(task.unit_id)
+                    if unit is None or unit.status in (
+                        UnitStatus.complete,
+                        UnitStatus.not_applicable,
+                        UnitStatus.inherited,
+                        UnitStatus.failed,
+                    ):
+                        continue
+                min_attempts = 2 if task.type == TaskType.analyze else 1
+                self.store.update_task_status(
+                    task.id,
+                    TaskStatus.pending,
+                    attempts_left=max(min_attempts, int(task.attempts_left or 0)),
+                )
+                revived_tasks += 1
+        return revived_units, revived_tasks
+
     def check_gate(self, *, accept_plan: bool = False) -> PlanEstimate:
         """Enforce human confirmation gate (docs/architecture.md §3.1) before dispatching analysis."""
         confirmed_keys = {c.key for c in self.store.list_conventions(status="confirmed")}

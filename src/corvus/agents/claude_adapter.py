@@ -16,6 +16,19 @@ from .base import (
     run_streaming_subprocess,
 )
 
+# Anthropic bills prompt-cache reads at 10% of uncached input tokens. Counting every repeated
+# multi-turn tool-call cache read at 1.0x inflates budget usage 5-15x relative to real cost and
+# `corvus plan` estimates.
+CACHE_READ_TOKEN_WEIGHT = 0.1
+
+
+def _effective_input_tokens(usage: dict) -> int:
+    """Compute cost-weighted input tokens from a Claude CLI `usage` object."""
+    uncached = int(usage.get("input_tokens") or 0)
+    cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+    cache_read = int(usage.get("cache_read_input_tokens") or 0)
+    return uncached + cache_create + round(cache_read * CACHE_READ_TOKEN_WEIGHT)
+
 
 def mcp_server_spec(request: AgentRequest, mcp_command: str) -> dict:
     return {"command": mcp_command, "args": [],
@@ -109,9 +122,8 @@ class ClaudeCliAdapter:
             raise RuntimeError(f"claude CLI returned an error: {str(data.get('result'))[:500]}")
         usage = data.get("usage") or {}
         if usage:
-            tokens_in = (usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0)
-                         + usage.get("cache_creation_input_tokens", 0))
-            tokens_out = usage.get("output_tokens", 0)
+            tokens_in = _effective_input_tokens(usage)
+            tokens_out = int(usage.get("output_tokens") or 0)
         else:
             tokens_in = int(data.get("total_input_tokens") or 0)
             tokens_out = int(data.get("total_output_tokens") or 0)

@@ -234,3 +234,119 @@ def test_batched_plan_and_run_on_all_skills_workspace_with_leftover_tasks(tmp_pa
         for u in store.list_units(skill_id="tenant-idor"):
             if u.applicable:
                 assert u.status == UnitStatus.pending
+
+
+def test_cli_budget_wind_down_warning_and_retry_skipped_with_max_tokens(tmp_path: Path):
+    """Verify prominent budget wind-down warning, status `skipped` column, `--max-tokens`, and `--retry-skipped`."""
+    from corvus.models import AttemptRecord
+
+    ws = tmp_path / "ws_budget"
+    res_init = runner.invoke(app, ["init", str(SAMPLE), "--skills", "cmd-injection,tenant-idor", "-w", str(ws)])
+    assert res_init.exit_code == 0, res_init.output
+
+    run_id = (ws / "current").read_text(encoding="utf-8").strip()
+    run_dir = ws / run_id
+
+    # Seed historical spent tokens (85,000) so a 100,000 budget immediately hits 80% wind-down
+    with BlackboardStore(run_dir / "run.db") as store:
+        store.enqueue_task(TaskRecord(
+            id="T-spent-hist",
+            type=TaskType.recon,
+            dedup_key="spent:hist",
+            status=TaskStatus.succeeded,
+            attempts_left=0,
+        ))
+        store.insert_attempt(AttemptRecord(
+            task_id="T-spent-hist",
+            no=1,
+            agent_role="recon",
+            model="claude",
+            status="succeeded",
+            tokens_in=80_000,
+            tokens_out=5_000,
+        ))
+        other_units = [u for u in store.list_units(skill_id="tenant-idor") if u.applicable]
+        assert other_units, "expected tenant-idor units in sample"
+        # Also mark one tenant-idor unit skipped_budget & cancelled to verify skill isolation on retry
+        store.update_unit_state(other_units[0].id, UnitStatus.skipped_budget, reason="prior budget stop")
+        store.enqueue_task(TaskRecord(
+            id="T-an-other-cancelled",
+            type=TaskType.analyze,
+            unit_id=other_units[0].id,
+            dedup_key=f"analyze:{other_units[0].id}",
+            status=TaskStatus.cancelled,
+            attempts_left=2,
+        ))
+        # Seed a cancelled summarize task for cmd-injection (must NOT be revived when --no-summaries is passed)
+        store.enqueue_task(TaskRecord(
+            id="T-sum-cmd-cancelled",
+            type=TaskType.summarize,
+            symbol_id="java:demo.Shared#foo()",
+            question="cmd-injection",
+            dedup_key="summarize:cmd-injection:java:demo.Shared#foo()",
+            status=TaskStatus.cancelled,
+            attempts_left=2,
+        ))
+
+    # 1) Run cmd-injection under tight --max-tokens 100000 -> hits 80% wind-down & prints prominent warning
+    res_stop = runner.invoke(
+        app,
+        [
+            "run",
+            "--skills", "cmd-injection",
+            "--no-summaries",
+            "--max-tokens", "100000",
+            "--accept-plan",
+            "--adapter", "mock",
+            "--no-challenge",
+            "-w", str(ws),
+        ],
+    )
+    assert res_stop.exit_code == 0, res_stop.output
+    assert "budget 80% wind-down" in res_stop.output
+    assert "budget limit reached" in res_stop.output
+    assert "--retry-skipped --max-tokens 0" in res_stop.output
+    assert "skipped_budget" in res_stop.output
+    assert "skipped" in res_stop.output
+
+    with BlackboardStore(run_dir / "run.db") as store:
+        cmd_units = [u for u in store.list_units(skill_id="cmd-injection") if u.applicable]
+        assert cmd_units and all(u.status == UnitStatus.skipped_budget for u in cmd_units)
+
+    # 2) `corvus plan --max-tokens 0` clears over-budget warning
+    res_plan_unlim = runner.invoke(
+        app,
+        ["plan", "--skills", "cmd-injection", "--no-summaries", "--max-tokens", "0", "-w", str(ws)],
+    )
+    assert res_plan_unlim.exit_code == 0, res_plan_unlim.output
+    assert "exceeds configured budget" not in res_plan_unlim.output
+
+    # 3) Re-run cmd-injection with --retry-skipped --max-tokens 0 -> revives & completes ONLY cmd-injection
+    res_retry = runner.invoke(
+        app,
+        [
+            "run",
+            "--skills", "cmd-injection",
+            "--no-summaries",
+            "--retry-skipped",
+            "--max-tokens", "0",
+            "--adapter", "mock",
+            "--no-challenge",
+            "-w", str(ws),
+        ],
+    )
+    assert res_retry.exit_code == 0, res_retry.output
+    assert "budget override: max_tokens=unlimited" in res_retry.output
+    assert "retry-skipped:" in res_retry.output
+    assert "budget limit reached" not in res_retry.output
+
+    with BlackboardStore(run_dir / "run.db") as store:
+        for u in store.list_units(skill_id="cmd-injection"):
+            if u.applicable:
+                assert u.status in (UnitStatus.complete, UnitStatus.partial)
+        # tenant-idor's skipped_budget unit & cancelled task stayed completely untouched!
+        assert store.get_unit(other_units[0].id).status == UnitStatus.skipped_budget
+        tasks = {t.id: t for t in store.list_tasks()}
+        assert tasks["T-an-other-cancelled"].status == TaskStatus.cancelled
+        # cmd-injection's cancelled summarize task stayed cancelled under --no-summaries!
+        assert tasks["T-sum-cmd-cancelled"].status == TaskStatus.cancelled

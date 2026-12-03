@@ -282,7 +282,8 @@ def test_claude_cli_adapter_command_and_run(tmp_path):
                         "output_tokens": 40}}
     binary = fake_cli(tmp_path, "claude", RECORDER + f"print({json.dumps(json.dumps(result))})\n")
     resp = ClaudeCliAdapter(binary=str(binary)).run(r)
-    assert resp.parsed.score == 2 and (resp.tokens_in, resp.tokens_out, resp.cost) == (155, 40, 0.0123)
+    # 100 uncached + 5 cache_creation + round(50 * 0.1) cache_read = 110 effective input tokens
+    assert resp.parsed.score == 2 and (resp.tokens_in, resp.tokens_out, resp.cost) == (110, 40, 0.0123)
     log = json.loads(Path(str(binary) + ".log").read_text())
     assert log["stdin"] == "USER PROMPT" and log["argv"][0] == "-p"
     assert log["env"] == {"CORVUS_RUN_DIR": str(run_dir), "CORVUS_ATTEMPT_TOKEN": "tok-123"}
@@ -331,7 +332,8 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 900, "ca
 """
     binary = fake_cli(tmp_path, "codex", script)
     resp = CodexCliAdapter(binary=str(binary)).run(r)
-    assert resp.parsed.verdict == "not_found" and (resp.tokens_in, resp.tokens_out) == (900, 70)
+    # (900 - 100) uncached + round(100 * 0.1) cached = 810 effective input tokens
+    assert resp.parsed.verdict == "not_found" and (resp.tokens_in, resp.tokens_out) == (810, 70)
     log = json.loads(Path(str(binary) + ".log").read_text())
     assert log["stdin"] == "SYS\n\nUSR" and log["argv"][:2] == ["exec", "--sandbox"]
     assert log["env"]["CORVUS_ATTEMPT_TOKEN"] == "tok-9"
@@ -376,7 +378,8 @@ def test_cli_adapters_stream_single_line_status_updates(tmp_path):
     claude_bin = fake_cli(tmp_path, "claude_stream", claude_script)
     resp_c = ClaudeCliAdapter(binary=str(claude_bin)).run(r_claude)
     assert resp_c.parsed.score == 3
-    assert (resp_c.tokens_in, resp_c.tokens_out, resp_c.cost) == (250, 60, 0.02)
+    # 200 uncached + round(50 * 0.1) cache_read = 205 effective input tokens
+    assert (resp_c.tokens_in, resp_c.tokens_out, resp_c.cost) == (205, 60, 0.02)
     assert any("fs.read_lines(src/main/java/com/acme/DbUtil.java:1-40)" in e for e in claude_events)
     assert any("Inspecting custom JDBC wrapper in DbUtil.java" in e for e in claude_events)
     assert all("\n" not in e for e in claude_events)
@@ -419,3 +422,35 @@ def test_cli_adapters_stream_single_line_status_updates(tmp_path):
     line3 = state.set_phase("Phase 2/3 · 重索引")
     assert line3.startswith("Phase 2/3 · 重索引") and "line one" not in line3
     assert compact_single_line("a\n\nb", 10) == "a b"
+
+
+def test_prompt_cache_read_token_weighting():
+    """High-volume multi-turn prompt-cache reads are discounted (0.1x) so budget matches real cost."""
+    claude_payload = json.dumps({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "total_cost_usd": 0.42,
+        "result": '{"score": 1, "reason": "ok"}',
+        "usage": {
+            "input_tokens": 1_200,
+            "cache_creation_input_tokens": 20_000,
+            "cache_read_input_tokens": 700_000,
+            "output_tokens": 4_500,
+        },
+    })
+    _, c_in, c_out, cost = ClaudeCliAdapter.parse_cli_output(claude_payload)
+    # 1,200 + 20,000 + round(700,000 * 0.1) = 91,200 (instead of raw 721,200)
+    assert (c_in, c_out, cost) == (91_200, 4_500, 0.42)
+
+    codex_jsonl = "\n".join([
+        json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 520_000, "cached_input_tokens": 500_000, "output_tokens": 3_000,
+        }}),
+        json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 10_000, "cached_input_tokens": 15_000, "output_tokens": 500,  # clamped to input_tokens
+        }}),
+    ])
+    x_in, x_out = CodexCliAdapter.parse_usage(codex_jsonl)
+    # Turn 1: (520,000 - 500,000) + 50,000 = 70,000; Turn 2: 0 + 1,000 = 1,000
+    assert (x_in, x_out) == (71_000, 3_500)

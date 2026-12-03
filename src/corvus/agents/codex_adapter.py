@@ -24,6 +24,16 @@ from .base import (
 
 DISABLED_FEATURES = ("shell_tool", "unified_exec", "browser_use", "computer_use", "apps")
 
+# OpenAI prompt-cache reads carry a ~90% discount (0.1x of uncached input tokens); in Responses API
+# usage payloads, `cached_input_tokens` is a subset of `input_tokens`.
+CACHE_READ_TOKEN_WEIGHT = 0.1
+
+
+def _effective_codex_input_tokens(usage: dict) -> int:
+    raw_in = int(usage.get("input_tokens") or 0)
+    cached_in = min(raw_in, max(0, int(usage.get("cached_input_tokens") or 0)))
+    return (raw_in - cached_in) + round(cached_in * CACHE_READ_TOKEN_WEIGHT)
+
 
 def _toml_str(value: str) -> str:
     return json.dumps(value)   # JSON string literal is a valid TOML basic string
@@ -100,8 +110,8 @@ class CodexCliAdapter:
                 continue
             usage = json.loads(line).get("usage")
             if usage:
-                tokens_in += usage.get("input_tokens", 0)
-                tokens_out += usage.get("output_tokens", 0)
+                tokens_in += _effective_codex_input_tokens(usage)
+                tokens_out += int(usage.get("output_tokens") or 0)
         return tokens_in, tokens_out
 
     def run(self, request: AgentRequest) -> AgentResponse:
