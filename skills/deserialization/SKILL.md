@@ -3,6 +3,8 @@ id: deserialization
 version: 1.2.0
 title: 不安全的反序列化 (Java / JSON / YAML / XML / Hessian / XStream / Kryo)
 severity_default: critical
+tier: critical
+tags: [rce]
 unit_mode: sink
 
 graph_columns:

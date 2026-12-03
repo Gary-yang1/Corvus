@@ -455,6 +455,40 @@ class BlackboardScheduler:
                 filtered.append(sf)
         return filtered
 
+    def _task_skill_id(self, conn_store: BlackboardStore, task: TaskRecord) -> str | None:
+        """Resolve which `skill_id` owns `task` (or None for run-level tasks like `recon`)."""
+        if task.type == TaskType.recon:
+            return None
+        if task.unit_id:
+            row = conn_store.conn.execute("SELECT skill_id FROM units WHERE id = ?", (task.unit_id,)).fetchone()
+            return str(row["skill_id"]) if row else None
+        if task.type == TaskType.summarize:
+            if task.question in self.skills:
+                return task.question
+            if task.dedup_key.startswith(("summarize:", "resummarize:")):
+                parts = task.dedup_key.split(":", 2)
+                if len(parts) >= 2 and parts[1]:
+                    return parts[1]
+            if task.dedup_key.startswith("dispute:") and task.symbol_id:
+                row = conn_store.conn.execute(
+                    "SELECT skill_id FROM summaries WHERE id = ?", (task.symbol_id,),
+                ).fetchone()
+                if row:
+                    return str(row["skill_id"])
+            if task.question and task.question.startswith("{"):
+                try:
+                    data = json.loads(task.question)
+                    if isinstance(data, dict) and data.get("skill_id"):
+                        return str(data["skill_id"])
+                except json.JSONDecodeError:
+                    pass
+        if task.type == TaskType.challenge and task.dedup_key.startswith("challenge:summary:") and task.symbol_id:
+            row = conn_store.conn.execute(
+                "SELECT skill_id FROM summaries WHERE id = ?", (task.symbol_id,),
+            ).fetchone()
+            return str(row["skill_id"]) if row else None
+        return None
+
     def _claim_next_task(
         self,
         conn_store: BlackboardStore,
@@ -462,21 +496,69 @@ class BlackboardScheduler:
         *,
         role_override: str | None = None,
     ) -> tuple[TaskRecord, int, int, str] | None:
-        """Atomically claim the highest-priority ready pending task and open a leased `running` attempt."""
-        placeholders = ",".join("?" * len(allowed_types))
-        type_vals = [str(t) for t in allowed_types]
+        """Atomically claim the highest-priority ready pending task for active `self.skills`."""
+        effective_types = [
+            str(t) for t in allowed_types
+            if not (self.summary_handler is None and t == TaskType.summarize)
+        ]
+        if not effective_types:
+            return None
+
+        placeholders = ",".join("?" * len(effective_types))
+        params: list[Any] = list(effective_types)
+
+        # Ignore pending summarize dependencies when summaries are disabled (`--no-summaries`),
+        # so leftover summarize tasks from an earlier full run never deadlock analyze tasks.
+        dep_blocker_extra = " AND dep.type != 'summarize'" if self.summary_handler is None else ""
+
+        skill_ids = sorted(self.skills.keys())
+        skill_filter_sql = ""
+        if skill_ids:
+            sk_ph = ",".join("?" * len(skill_ids))
+            sum_like_sql = " OR ".join("t.dedup_key LIKE ?" for _ in skill_ids)
+            skill_filter_sql = f"""
+              AND (
+                  t.type = 'recon'
+                  OR (t.unit_id IS NOT NULL AND EXISTS (
+                      SELECT 1 FROM units u WHERE u.id = t.unit_id AND u.skill_id IN ({sk_ph})
+                  ))
+                  OR (t.type = 'summarize' AND (
+                      t.question IN ({sk_ph})
+                      OR ({sum_like_sql})
+                      OR (t.dedup_key LIKE 'dispute:%' AND EXISTS (
+                          SELECT 1 FROM summaries ms WHERE ms.id = t.symbol_id AND ms.skill_id IN ({sk_ph})
+                      ))
+                      OR (
+                          COALESCE(t.question, '') = ''
+                          AND t.dedup_key NOT LIKE 'summarize:%'
+                          AND t.dedup_key NOT LIKE 'resummarize:%'
+                          AND t.dedup_key NOT LIKE 'dispute:%'
+                      )
+                  ))
+                  OR (t.type = 'challenge' AND t.dedup_key LIKE 'challenge:summary:%' AND EXISTS (
+                      SELECT 1 FROM summaries ms WHERE ms.id = t.symbol_id AND ms.skill_id IN ({sk_ph})
+                  ))
+              )
+            """
+            params.extend(skill_ids)
+            params.extend(skill_ids)
+            params.extend(f"summarize:{sid}:%" for sid in skill_ids)
+            params.extend(skill_ids)
+            params.extend(skill_ids)
+
         sql = f"""
             SELECT t.id
             FROM tasks t
             LEFT JOIN scheduler_priorities p ON p.task_id = t.id
             WHERE t.status = 'pending'
               AND t.type IN ({placeholders})
+              {skill_filter_sql}
               AND NOT EXISTS (
                   SELECT 1
                   FROM scheduler_task_deps d
                   JOIN tasks dep ON dep.id = d.depends_on_task_id
                   WHERE d.task_id = t.id
-                    AND dep.status IN ('pending', 'running')
+                    AND dep.status IN ('pending', 'running'){dep_blocker_extra}
               )
             ORDER BY
                 CASE
@@ -495,7 +577,7 @@ class BlackboardScheduler:
             LIMIT 1
         """
         with conn_store.transaction(immediate=True) as conn:
-            row = conn.execute(sql, type_vals).fetchone()
+            row = conn.execute(sql, params).fetchone()
             if row is None:
                 return None
             task_id = row["id"]
@@ -2183,6 +2265,8 @@ class BlackboardScheduler:
 
     def _sync_task_dependencies(self) -> None:
         """Bind pending analyze tasks to active hot-method summarize / summary-challenge tasks in their closure."""
+        if self.summary_handler is None:
+            return
         active_tasks = [
             t for t in self.store.list_tasks()
             if t.status in (TaskStatus.pending, TaskStatus.running)
@@ -2222,7 +2306,7 @@ class BlackboardScheduler:
         dep_edges: list[tuple[str, str]] = []
         for task in pending_analyzes:
             unit = units_by_id.get(task.unit_id or "")
-            if unit is None:
+            if unit is None or unit.skill_id not in self.skills:
                 continue
             closure = self._unit_closure_symbols(self.store, unit, targets_by_id.get(unit.target_id))
             for sym in closure:
@@ -2238,9 +2322,12 @@ class BlackboardScheduler:
 
     def _cancel_remaining_for_budget(self, reason: str) -> None:
         for task in self.store.list_tasks(status=TaskStatus.pending):
+            sk = self._task_skill_id(self.store, task)
+            if sk is not None and sk not in self.skills:
+                continue
             self.store.update_task_status(task.id, TaskStatus.cancelled)
         for unit in self.store.list_units():
-            if unit.applicable and unit.status == UnitStatus.pending:
+            if unit.applicable and unit.status == UnitStatus.pending and unit.skill_id in self.skills:
                 self.store.update_unit_state(unit.id, UnitStatus.skipped_budget, reason=reason)
 
     def run(self, *, accept_plan: bool = False) -> ScheduleSummary:

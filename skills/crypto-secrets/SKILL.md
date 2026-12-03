@@ -3,6 +3,8 @@ id: crypto-secrets
 version: 1.0.0
 title: 硬编码密钥 / 弱加密算法 / 不安全 TLS 校验 / JWT 弱密钥
 severity_default: high
+tier: low
+tags: [config]
 unit_mode: sink
 
 graph_columns:

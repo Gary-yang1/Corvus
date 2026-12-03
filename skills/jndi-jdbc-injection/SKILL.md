@@ -3,6 +3,8 @@ id: jndi-jdbc-injection
 version: 1.0.0
 title: JNDI 注入与恶意 JDBC URL 注入 (RCE / 任意文件读取)
 severity_default: critical
+tier: critical
+tags: [rce, injection, fast]
 unit_mode: sink
 
 graph_columns:

@@ -3,6 +3,8 @@ id: cmd-injection
 version: 1.0.0
 title: 系统命令注入 / 远程命令执行 (RCE)
 severity_default: critical
+tier: critical
+tags: [rce, injection, fast]
 unit_mode: sink
 
 graph_columns:

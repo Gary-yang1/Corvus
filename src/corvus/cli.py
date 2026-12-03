@@ -162,24 +162,58 @@ def _json(data: Any) -> str:
 
 # ---------------------------------------------------------------- skills
 
+_SKILLS_HELP = (
+    "Skill IDs, tiers (critical|high|medium|low), presets (fast|rce|injection|auth|config), "
+    "'all', or '-exclude' (repeatable or comma-separated, e.g. critical,-deserialization)"
+)
+
+
 @skills_app.command("list")
-def skills_list(custom_dir: Optional[Path] = typer.Option(None, help="Extra custom SKILL.md directory")):
-    """List available audit skills."""
-    table = Table("id", "version", "unit_mode", "severity", "steps", "references", title="corvus skills")
-    for s in _skills_source(str(custom_dir) if custom_dir else None).values():
-        table.add_row(s.id, s.version, str(s.unit_mode), s.severity_default, str(len(s.required_steps)),
-                      ", ".join(s.references) or "-")
+def skills_list(
+    group: Optional[list[str]] = typer.Option(
+        None, "--group", "-g", "--skills",
+        help="Filter by tier/preset/skill selector (e.g. critical, fast, all,-auth)",
+    ),
+    custom_dir: Optional[Path] = typer.Option(None, help="Extra custom SKILL.md directory"),
+):
+    """List available audit skills with batching tiers and preset tags."""
+    from .skills import effective_skill_tags, effective_skill_tier, select_skills
+
+    all_skills = _skills_source(str(custom_dir) if custom_dir else None)
+    try:
+        shown = select_skills(all_skills, group) if group else all_skills
+    except (KeyError, ValueError) as exc:
+        _fail(str(exc))
+
+    table = Table("id", "tier", "tags", "version", "mode", "severity", "steps", "references", title="corvus skills")
+    for s in shown.values():
+        table.add_row(
+            s.id,
+            effective_skill_tier(s),
+            ", ".join(effective_skill_tags(s)) or "-",
+            s.version,
+            str(s.unit_mode),
+            s.severity_default,
+            str(len(s.required_steps)),
+            ", ".join(s.references) or "-",
+        )
     console.print(table)
 
 
 @skills_app.command("show")
 def skills_show(skill_id: str, custom_dir: Optional[Path] = typer.Option(None)):
     """Show one skill: steps, criteria and references."""
+    from .skills import effective_skill_tags, effective_skill_tier
+
     skills = _skills_source(str(custom_dir) if custom_dir else None)
     if skill_id not in skills:
         _fail(f"unknown skill {skill_id} (available: {', '.join(skills)})")
     s = skills[skill_id]
-    console.print(f"[bold]{s.id}@{s.version}[/bold] · {s.title} · unit_mode={s.unit_mode} · {s.skill_path}")
+    tags_str = ", ".join(effective_skill_tags(s)) or "-"
+    console.print(
+        f"[bold]{s.id}@{s.version}[/bold] · {s.title} · tier={effective_skill_tier(s)} · "
+        f"tags={tags_str} · unit_mode={s.unit_mode} · {s.skill_path}"
+    )
     table = Table("step", "title", "ask", "accepts")
     for st in s.required_steps:
         table.add_row(st.id, st.title, st.ask, ", ".join(st.accepts))
@@ -195,7 +229,7 @@ def init(
     repo: Path = typer.Argument(..., exists=True, file_okay=True, dir_okay=True,
                                 help="Source repository directory or standalone .jar/.war archive to audit"),
     commit: Optional[str] = typer.Option(None, help="Git ref to archive (git work trees only)"),
-    skills: Optional[list[str]] = typer.Option(None, "--skills", help="Skill ids (repeatable); default all"),
+    skills: Optional[list[str]] = typer.Option(None, "--skills", help=_SKILLS_HELP),
     artifacts: Optional[list[Path]] = typer.Option(None, "--artifact", "-a", exists=True, dir_okay=False,
                                                    help="JAR/WAR artifact to freeze (repo mode: first=app, rest=dependency; archive mode: all=dependency)"),
     decompiler: Optional[Path] = typer.Option(None, "--decompiler", exists=True, dir_okay=False,
@@ -258,7 +292,10 @@ def init(
         base_dir = resolve_run_dir(ws) if base == "latest" else resolve_run_dir(Path(base))
     run_dir = _next_run_dir(ws)
     run_id = run_dir.name
-    selected = list(_skills_source(str(custom_dir) if custom_dir else None, enabled=skills or None).values())
+    try:
+        selected = list(_skills_source(str(custom_dir) if custom_dir else None, enabled=skills or None).values())
+    except (KeyError, ValueError) as exc:
+        _fail(str(exc))
 
     cfg = default_config(repo=str(target_path), commit=commit or "", skills=[f"{s.id}@{s.version}" for s in selected],
                          base_run=str(base_dir) if base_dir else None, jdk=jdk, maven=mvn)
@@ -575,12 +612,26 @@ def _frozen_skills(lock: dict):
 # ---------------------------------------------------------------- plan / units
 
 @app.command()
-def plan(workspace: Optional[Path] = WorkspaceOpt):
-    """Per-role token p50/p90 and cost estimate."""
+def plan(
+    skills: Optional[list[str]] = typer.Option(None, "--skills", help=_SKILLS_HELP),
+    no_summaries: bool = typer.Option(False, "--no-summaries", help="Estimate plan with hot-method summaries disabled"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Per-role token p50/p90 and cost estimate (supports --skills batch/group filtering)."""
     from .planner import build_plan, format_plan_table
+    from .skills import select_skills
+
     with _open(workspace) as ws:
-        estimate = build_plan(ws.store, ws.run_id, ws.config, list(ws.skills().values()),
-                              hot_threshold=ws.config.summaries.hot_threshold)
+        all_skills = ws.skills()
+        try:
+            chosen = select_skills(all_skills, skills) if skills else all_skills
+        except (KeyError, ValueError) as exc:
+            _fail(str(exc))
+        cfg = ws.config.model_copy(deep=True)
+        if no_summaries:
+            cfg.summaries.enabled = False
+        estimate = build_plan(ws.store, ws.run_id, cfg, list(chosen.values()),
+                              hot_threshold=cfg.summaries.hot_threshold)
         console.print(format_plan_table(estimate), markup=False, highlight=False)
 
 
@@ -1080,6 +1131,9 @@ def _scheduler(
     challenge_model: str | None = None,
     challenge_binary: str | None = None,
     challenge: bool = True,
+    selected_skills: dict[str, Any] | None = None,
+    summaries_enabled: bool | None = None,
+    concurrency: int | None = None,
 ):
     from .challenge import make_challenge_handler, make_ranker_handler
     from .scheduler import BlackboardScheduler
@@ -1087,8 +1141,12 @@ def _scheduler(
 
     main = _agent(adapter)
     adapters = {"default": main, "challenge": _agent(challenge_adapter, binary=challenge_binary)}
-    skills = ws.skills()
+    skills = dict(selected_skills) if selected_skills is not None else ws.skills()
     cfg = _runtime_config(ws, adapter, challenge_adapter, model=model, challenge_model=challenge_model)
+    if summaries_enabled is not None:
+        cfg.summaries.enabled = summaries_enabled
+    if concurrency is not None:
+        cfg.concurrency["agents"] = max(1, int(concurrency))
     ranker_model = cfg.agents["ranker"].model if "ranker" in cfg.agents else ""
     summary_model = cfg.agents["summarize"].model if "summarize" in cfg.agents else ""
     challenge_cfg = cfg.agents.get("challenge")
@@ -1120,34 +1178,57 @@ def run(
     model: Optional[str] = typer.Option(None, "--model", help="Override model for --adapter (empty = CLI default)"),
     challenge_model: Optional[str] = typer.Option(None, "--challenge-model",
                                                   help="Override model for --challenge-adapter (empty = CLI default)"),
+    skills: Optional[list[str]] = typer.Option(None, "--skills", help=_SKILLS_HELP),
+    no_summaries: bool = typer.Option(False, "--no-summaries", help="Skip hot-method summaries and go straight to analyze"),
+    concurrency: Optional[int] = typer.Option(None, "--concurrency", "-j", min=1, help="Parallel agent worker count"),
     accept_plan: bool = typer.Option(False, "--accept-plan", help="Accept an over-budget plan"),
     resume: bool = typer.Option(False, "--resume", help="Recover stale attempts and continue"),
     no_challenge: bool = typer.Option(False, "--no-challenge", help="Skip the blind Challenge stage"),
     workspace: Optional[Path] = WorkspaceOpt,
 ):
-    """Run the multi-agent blackboard scheduler."""
+    """Run the multi-agent blackboard scheduler (supports --skills batch/group filtering)."""
     from .scheduler import GateBlockedError
+    from .skills import select_skills
     from .summaries import enqueue_hot_summary_tasks
     with _open(workspace) as ws:
+        all_skills = ws.skills()
+        try:
+            chosen_skills = select_skills(all_skills, skills) if skills else all_skills
+        except (KeyError, ValueError) as exc:
+            _fail(str(exc))
+
+        eff_summaries = False if no_summaries else ws.config.summaries.enabled
+        if skills:
+            console.print(
+                f"  skills batch ({len(chosen_skills)}/{len(all_skills)}): {', '.join(chosen_skills)}",
+                soft_wrap=True,
+            )
         if adapter == "mock":
             console.print("[dim]mock demo agent: quotes snapshot code along each chain; not a real analysis[/dim]")
-        if ws.config.summaries.enabled:
-            enqueue_hot_summary_tasks(ws.store, ws.run_id, list(ws.skills().values()),
+        if eff_summaries:
+            enqueue_hot_summary_tasks(ws.store, ws.run_id, list(chosen_skills.values()),
                                       hot_threshold=ws.config.summaries.hot_threshold,
                                       closure_depth=ws.config.prefilter.closure_depth)
-        sched = _scheduler(ws, adapter, challenge_adapter, model=model, challenge_model=challenge_model,
-                           challenge=not no_challenge)
+        sched = _scheduler(
+            ws, adapter, challenge_adapter,
+            model=model, challenge_model=challenge_model,
+            challenge=not no_challenge,
+            selected_skills=chosen_skills,
+            summaries_enabled=eff_summaries,
+            concurrency=concurrency,
+        )
         if resume:
             recovered = sched.recover_stale_attempts()
             console.print(f"resume: {len(recovered)} stale attempt(s) recovered")
         stop = threading.Event()
+        active_skill_ids = set(chosen_skills) if skills else None
 
         def watch(progress: Progress, bar) -> None:
             with BlackboardStore(ws.run_dir / "run.db") as watcher:
                 while not stop.is_set():
-                    _update_progress(progress, bar, watcher)
+                    _update_progress(progress, bar, watcher, skill_ids=active_skill_ids, include_summaries=eff_summaries)
                     stop.wait(0.2)
-                _update_progress(progress, bar, watcher)
+                _update_progress(progress, bar, watcher, skill_ids=active_skill_ids, include_summaries=eff_summaries)
 
         with Progress(TextColumn("{task.description}"), BarColumn(), TextColumn("{task.completed}/{task.total}"),
                       console=console, transient=True) as progress:
@@ -1281,8 +1362,30 @@ def _summary_text(summary: Any) -> str:
     return ", ".join(f"{k}={v}" for k, v in data.items() if not isinstance(v, (list, dict)) or v)
 
 
-def _update_progress(progress: Progress, bar, store: BlackboardStore) -> None:
+def _update_progress(
+    progress: Progress,
+    bar,
+    store: BlackboardStore,
+    *,
+    skill_ids: set[str] | None = None,
+    include_summaries: bool = True,
+) -> None:
     tasks = store.list_tasks()
+    if not include_summaries:
+        tasks = [t for t in tasks if t.type != "summarize"]
+    if skill_ids is not None:
+        unit_skills = {u.id: u.skill_id for u in store.list_units()}
+        filtered = []
+        for t in tasks:
+            if t.type == "recon":
+                continue
+            if t.unit_id:
+                if unit_skills.get(t.unit_id) in skill_ids:
+                    filtered.append(t)
+            elif t.type == "summarize":
+                if t.question in skill_ids or any(t.dedup_key.startswith(f"summarize:{sid}:") for sid in skill_ids):
+                    filtered.append(t)
+        tasks = filtered
     done = sum(1 for t in tasks if t.status in ("succeeded", "failed", "cancelled", "blocked"))
     running = [t.type for t in tasks if t.status == "running"]
     progress.update(bar, total=max(1, len(tasks)), completed=done,

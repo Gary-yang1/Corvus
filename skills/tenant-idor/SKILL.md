@@ -3,6 +3,8 @@ id: tenant-idor
 version: 1.2.0
 title: 租户隔离 / 水平越权读取
 severity_default: high
+tier: medium
+tags: [auth]
 unit_mode: entry
 
 graph_columns:

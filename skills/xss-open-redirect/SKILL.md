@@ -3,6 +3,8 @@ id: xss-open-redirect
 version: 1.0.0
 title: 跨站脚本 (XSS) / 开放重定向 / CRLF 响应头注入
 severity_default: medium
+tier: medium
+tags: []
 unit_mode: sink
 
 graph_columns:

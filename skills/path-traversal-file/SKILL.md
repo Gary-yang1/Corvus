@@ -3,6 +3,8 @@ id: path-traversal-file
 version: 1.0.0
 title: 任意文件读写 / 路径穿越 / 任意文件上传 / ZipSlip
 severity_default: high
+tier: high
+tags: [fast]
 unit_mode: sink
 
 graph_columns:

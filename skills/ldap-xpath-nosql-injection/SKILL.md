@@ -3,6 +3,8 @@ id: ldap-xpath-nosql-injection
 version: 1.0.0
 title: LDAP / XPath / NoSQL / Redis Lua 注入
 severity_default: high
+tier: high
+tags: [injection]
 unit_mode: sink
 
 graph_columns:

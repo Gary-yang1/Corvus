@@ -3,6 +3,8 @@ id: auth-bypass-bfla
 version: 1.0.0
 title: 认证绕过与垂直越权 (Broken Function Level Authorization / JWT / Filter Bypass)
 severity_default: high
+tier: high
+tags: [auth]
 unit_mode: entry
 
 graph_columns:

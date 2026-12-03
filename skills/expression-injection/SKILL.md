@@ -3,6 +3,8 @@ id: expression-injection
 version: 1.0.0
 title: 表达式 / 脚本 / 模板注入 (SpEL / OGNL / MVEL / Groovy / SSTI)
 severity_default: critical
+tier: critical
+tags: [rce, injection, fast]
 unit_mode: sink
 
 graph_columns:

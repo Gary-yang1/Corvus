@@ -3,6 +3,8 @@ id: spring-config-exposure
 version: 1.0.0
 title: 框架安全配置与敏感管理面暴露 (Actuator / Druid / H2 / CORS / web.xml)
 severity_default: high
+tier: high
+tags: [config, fast]
 unit_mode: config
 
 graph_columns:

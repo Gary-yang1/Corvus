@@ -177,6 +177,8 @@ class SkillSpec(_Model):
     version: str
     title: str
     severity_default: str = "medium"
+    tier: str | None = None
+    tags: list[str] = Field(default_factory=list)
     unit_mode: UnitMode
     skill_path: str
     sha256: str

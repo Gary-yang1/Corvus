@@ -3,6 +3,8 @@ id: ssrf
 version: 1.0.0
 title: 服务端请求伪造 (SSRF)
 severity_default: high
+tier: high
+tags: [fast]
 unit_mode: sink
 
 graph_columns:

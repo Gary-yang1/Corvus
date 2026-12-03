@@ -3,6 +3,8 @@ id: xxe
 version: 1.0.0
 title: XML 外部实体注入 (XXE)
 severity_default: high
+tier: high
+tags: [injection, fast]
 unit_mode: sink
 
 graph_columns:

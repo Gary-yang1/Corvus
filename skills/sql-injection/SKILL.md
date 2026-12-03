@@ -3,6 +3,8 @@ id: sql-injection
 version: 1.0.0
 title: SQL 注入 (MyBatis / JDBC / JPA / MyBatis-Plus)
 severity_default: critical
+tier: critical
+tags: [injection, fast]
 unit_mode: sink
 
 graph_columns:
