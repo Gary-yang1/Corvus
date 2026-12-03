@@ -447,6 +447,7 @@ public class DiagServlet extends HttpServlet {
 def test_package_filter_legacy_output_errors_and_incremental_jar(tmp_path, monkeypatch):
     monkeypatch.delenv("CORVUS_VINEFLOWER_JAR", raising=False)
     monkeypatch.delenv("CORVUS_CFR_JAR", raising=False)
+    monkeypatch.setenv("CORVUS_TOOLS_DIR", str(tmp_path / "empty-tools"))
 
     jdk_home = _make_fake_jdk(tmp_path)
     # "legacy" in engine filename triggers Fernflower-style `<out>/classes.jar` archive output!
@@ -458,9 +459,11 @@ def test_package_filter_legacy_output_errors_and_incremental_jar(tmp_path, monke
         "org/vendor/noise/VendorClass.class": _fake_class("package org.vendor.noise;\npublic class VendorClass {}\n"),
     }))
 
-    # 1. Missing decompiler fails cleanly and leaves no broken run_dir.
+    # 1. Missing decompiler (with auto-download disabled) fails cleanly and leaves no broken run_dir.
     ws_missing = tmp_path / "ws_missing"
-    fail_missing = _invoke("init", str(app_v1), "--jdk", str(jdk_home), "-w", str(ws_missing))
+    fail_missing = _invoke(
+        "init", str(app_v1), "--jdk", str(jdk_home), "--maven-mode", "local_only", "-w", str(ws_missing),
+    )
     assert fail_missing.exit_code == 1
     assert "--decompiler" in fail_missing.output and "CORVUS_VINEFLOWER_JAR" in fail_missing.output
     assert not (ws_missing / "run_001").exists()

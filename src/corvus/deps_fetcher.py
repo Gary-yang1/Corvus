@@ -24,11 +24,14 @@ import stat
 import subprocess
 import tempfile
 from typing import Any
+import urllib.error
+import urllib.request
 import zipfile
 
 from lxml import etree
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import __version__
 from .artifacts import (
     MAX_RESOURCE_BYTES,
     _RESOURCE_EXTENSIONS,
@@ -43,7 +46,7 @@ from .indexer.mybatis_index import xml_parser
 from .indexer.query import q_deps
 from .models import Artifact, GapRecord, SnapshotFile
 from .store import BlackboardStore
-from .tools.decompiler import DECOMPILED_DIR, DecompilerAdapter
+from .tools.decompiler import DECOMPILED_DIR, DecompilerAdapter, ensure_decompiler_ready
 
 MATERIALIZED_DEPS_FILENAME = "materialized_deps.json"
 
@@ -724,6 +727,253 @@ def decompile_artifact_into_run(
     )
 
 
+def _find_sources_in_m2(local_repo: Path, group_id: str, artifact_id: str, version: str) -> Path | None:
+    try:
+        jar = local_repo.joinpath(*group_id.split(".")) / artifact_id / version / f"{artifact_id}-{version}-sources.jar"
+        if jar.is_file() and zipfile.is_zipfile(jar):
+            return jar
+    except OSError:
+        return None
+    return None
+
+
+def _find_sources_in_gradle_cache(
+    gradle_cache: Path, group_id: str, artifact_id: str, version: str,
+) -> Path | None:
+    try:
+        base = gradle_cache / group_id / artifact_id / version
+        if not base.is_dir():
+            return None
+        for cand in sorted(base.glob(f"*/{artifact_id}-{version}-sources.jar")):
+            if cand.is_file() and zipfile.is_zipfile(cand):
+                return cand
+    except OSError:
+        return None
+    return None
+
+
+def _jar_has_java_sources(jar_path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(jar_path) as zf:
+            return any(n.endswith(".java") and not n.endswith("/") for n in zf.namelist())
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def _try_fetch_sources_via_http(
+    local_repo: Path,
+    group_id: str,
+    artifact_id: str,
+    version: str,
+    repositories: Sequence[tuple[str, str]],
+    *,
+    timeout_s: float = 8.0,
+) -> Path | None:
+    """Fast, non-fatal HTTP probe for `<artifact>-<version>-sources.jar` (avoids decompilation for OSS jars)."""
+    rel_url = f"{'/'.join(group_id.split('.'))}/{artifact_id}/{version}/{artifact_id}-{version}-sources.jar"
+    repo_urls = [url.rstrip("/") for _, url in repositories]
+    if not any("repo.maven.apache.org" in u or "repo1.maven.org" in u for u in repo_urls):
+        repo_urls.append("https://repo1.maven.org/maven2")
+
+    dest = local_repo.joinpath(*group_id.split(".")) / artifact_id / version / f"{artifact_id}-{version}-sources.jar"
+    for base_url in repo_urls:
+        url = f"{base_url}/{rel_url}"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": f"corvus/{__version__}"})
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                if getattr(resp, "status", 200) != 200:
+                    continue
+                data = resp.read()
+        except (urllib.error.URLError, TimeoutError, OSError):
+            continue
+        if not data:
+            continue
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            staged = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+            staged.write_bytes(data)
+            if zipfile.is_zipfile(staged) and _jar_has_java_sources(staged):
+                os.replace(staged, dest)
+                return dest
+            staged.unlink(missing_ok=True)
+        except OSError:
+            continue
+    return None
+
+
+def resolve_or_fetch_sources_jar(
+    resolved_maven: ResolvedMaven,
+    group_id: str,
+    artifact_id: str,
+    version: str,
+    repositories: Sequence[tuple[str, str]],
+) -> tuple[Path, str] | None:
+    """Best-effort lookup for a matching `-sources.jar` (local caches first, fast HTTP in `download` mode)."""
+    if resolved_maven.mode == "disabled":
+        return None
+    if found := _find_sources_in_m2(resolved_maven.local_repo, group_id, artifact_id, version):
+        if _jar_has_java_sources(found):
+            return found, "m2_sources"
+    if found := _find_sources_in_gradle_cache(resolved_maven.gradle_cache, group_id, artifact_id, version):
+        if _jar_has_java_sources(found):
+            return found, "gradle_sources"
+    if resolved_maven.mode == "download":
+        if found := _try_fetch_sources_via_http(
+            resolved_maven.local_repo, group_id, artifact_id, version, repositories,
+        ):
+            return found, "http_sources"
+    return None
+
+
+def extract_sources_jar_into_run(
+    store: BlackboardStore,
+    run_dir: Path,
+    artifact: Artifact,
+    sources_jar: Path,
+    *,
+    adjacent_pom: Path | None = None,
+    group_id: str = "",
+    artifact_id: str = "",
+    version: str = "",
+    source: str = "m2_sources",
+    reason: str = "",
+) -> MaterializedJarInfo:
+    """Extract real `.java` files from `-sources.jar` plus XML/YAML/POM resources from the binary JAR."""
+    frozen = frozen_artifact_path(run_dir / "artifacts", artifact)
+    resources: dict[str, bytes] = {}
+    embedded_pom_bytes: list[bytes] = []
+    outer_classes: list[str] = []
+
+    with zipfile.ZipFile(frozen) as archive:
+        names = archive.namelist()
+        roots = _class_roots(names)
+        cls_set: set[str] = set()
+        for info in sorted(archive.infolist(), key=lambda i: i.filename):
+            if info.is_dir():
+                continue
+            name = info.filename
+            parts = PurePosixPath(name).parts
+            if any(part in ("", ".", "..", "/") for part in parts) or name.startswith("/"):
+                continue
+            cls_rel = _class_path(name, roots)
+            if cls_rel is not None:
+                cls_set.add(cls_rel)
+                continue
+            p = PurePosixPath(name)
+            if p.suffix.lower() in _RESOURCE_EXTENSIONS or p.name == "pom.xml":
+                if info.file_size > MAX_RESOURCE_BYTES:
+                    continue
+                data = archive.read(info)
+                resources[PurePosixPath(*parts).as_posix()] = data
+                if p.name == "pom.xml":
+                    embedded_pom_bytes.append(data)
+        outer_classes = sorted({c[:-6] for c in cls_set if "$" not in c[:-6].rsplit("/", 1)[-1]})
+
+    rel_root = f"{DECOMPILED_DIR}/sources/{artifact.sha256}"
+    out_root = (run_dir / rel_root).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    manifest_rows: list[SnapshotFile] = []
+
+    java_count = 0
+    with zipfile.ZipFile(sources_jar) as src_zip:
+        for info in sorted(src_zip.infolist(), key=lambda i: i.filename):
+            if info.is_dir() or not info.filename.endswith(".java"):
+                continue
+            parts = PurePosixPath(info.filename).parts
+            if any(part in ("", ".", "..", "/") for part in parts) or info.filename.startswith("/"):
+                continue
+            norm_rel = PurePosixPath(*parts).as_posix()
+            target = (out_root / norm_rel).resolve()
+            if not target.is_relative_to(out_root):
+                continue
+            raw = src_zip.read(info)
+            try:
+                raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raw = raw.decode("utf-8", errors="replace").encode("utf-8")
+            _write_readonly_file(target, raw)
+            actual = target.read_bytes()
+            java_count += 1
+            manifest_rows.append(SnapshotFile(
+                path=f"{rel_root}/{norm_rel}",
+                origin="decompiled",
+                blob_oid_or_sha256=hashlib.sha256(actual).hexdigest(),
+                artifact_id=artifact.id,
+                engine="sources",
+                engine_version=version or None,
+                in_scope=artifact.in_scope,
+            ))
+
+    resource_count = 0
+    for res_rel, raw in sorted(resources.items()):
+        target = (out_root / res_rel).resolve()
+        if not target.is_relative_to(out_root):
+            continue
+        _write_readonly_file(target, raw)
+        actual = target.read_bytes()
+        resource_count += 1
+        manifest_rows.append(SnapshotFile(
+            path=f"{rel_root}/{res_rel}",
+            origin="decompiled",
+            blob_oid_or_sha256=hashlib.sha256(actual).hexdigest(),
+            artifact_id=artifact.id,
+            engine="sources",
+            engine_version=version or None,
+            in_scope=artifact.in_scope,
+        ))
+
+    transitive_deps: list[dict[str, str]] = []
+    seen_td: set[tuple[str, str, str]] = set()
+    for pom_data in embedded_pom_bytes:
+        for dep in parse_pom_dependencies(pom_data):
+            key = (dep["group_id"], dep["artifact_id"], dep["version"])
+            if key not in seen_td:
+                seen_td.add(key)
+                transitive_deps.append(dep)
+
+    if adjacent_pom is not None and adjacent_pom.is_file():
+        pom_data = adjacent_pom.read_bytes()
+        for dep in parse_pom_dependencies(pom_data):
+            key = (dep["group_id"], dep["artifact_id"], dep["version"])
+            if key not in seen_td:
+                seen_td.add(key)
+                transitive_deps.append(dep)
+        if not embedded_pom_bytes:
+            dep_pom_rel = "META-INF/corvus-dep/pom.xml"
+            dep_pom_target = (out_root / dep_pom_rel).resolve()
+            _write_readonly_file(dep_pom_target, pom_data)
+            actual = dep_pom_target.read_bytes()
+            resource_count += 1
+            manifest_rows.append(SnapshotFile(
+                path=f"{rel_root}/{dep_pom_rel}",
+                origin="decompiled",
+                blob_oid_or_sha256=hashlib.sha256(actual).hexdigest(),
+                artifact_id=artifact.id,
+                engine="sources",
+                engine_version=version or None,
+                in_scope=artifact.in_scope,
+            ))
+
+    if manifest_rows:
+        store.upsert_files(manifest_rows)
+
+    return MaterializedJarInfo(
+        group_id=group_id,
+        artifact_id=artifact_id,
+        version=version,
+        source=source,
+        artifact_id_db=artifact.id,
+        artifact_sha256=artifact.sha256,
+        decompiled_root=rel_root,
+        total_outer_classes=len(outer_classes) or java_count,
+        decompiled_java_files=java_count,
+        resource_files=resource_count,
+        failed_classes=[],
+        transitive_deps=transitive_deps,
+        reason=reason,
+    )
+
+
 # ---------------------------------------------------------------- top-level Recon phase orchestrator
 
 def materialize_dependency_jars(
@@ -739,8 +989,10 @@ def materialize_dependency_jars(
     skip_coords: set[tuple[str, str]] | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> MaterializeReport:
-    """Validate, locate/fetch, freeze, and decompile missing business dependency JARs.
+    """Validate, locate/fetch, freeze, and extract (`-sources.jar`) or decompile missing business JARs.
 
+    Auto-provisions a JDK-compatible decompiler (Vineflower on JDK 17+, CFR on JDK 8+) on demand when
+    no `-sources.jar` is available and `maven.mode == 'download'`.
     Never fails silently: any requested business JAR that cannot be located, downloaded, or
     decompiled records an explicit `missing_artifact` Gap on the blackboard.
     """
@@ -786,7 +1038,6 @@ def materialize_dependency_jars(
     if not valid_reqs:
         return report
 
-    adapter = decompiler_adapter or DecompilerAdapter.from_config(config)
     decompiled_dir = run_dir / DECOMPILED_DIR
     repo_roots = [src_root] + ([decompiled_dir] if decompiled_dir.is_dir() else [])
     repositories = extract_build_repositories(repo_roots)
@@ -799,12 +1050,46 @@ def materialize_dependency_jars(
         report.failed.append(f"{req.coord}: {reason}")
         report.failed_coords.add((req.group_id, req.artifact_id))
 
-    # Verify decompiler availability up front before downloading/freezing JARs
+    # Lazy on-demand decompiler readiness (only provisioned if a JAR actually lacks `-sources.jar` and has `.class` files)
+    adapter: DecompilerAdapter | None = decompiler_adapter
+    decompiler_checked = False
     decompiler_err: str | None = None
-    try:
-        adapter._engine(None)
-    except ValueError as exc:
-        decompiler_err = str(exc)
+
+    def _ensure_adapter() -> tuple[DecompilerAdapter | None, str | None]:
+        nonlocal adapter, decompiler_checked, decompiler_err
+        if decompiler_checked:
+            return adapter, decompiler_err
+        decompiler_checked = True
+        if adapter is not None:
+            try:
+                adapter._engine(None)
+                return adapter, None
+            except ValueError as exc:
+                decompiler_err = str(exc)
+                return None, decompiler_err
+        try:
+            ready_adapter, note = ensure_decompiler_ready(
+                config,
+                allow_download=(resolved_maven.mode == "download"),
+                run_dir=run_dir,
+                on_progress=on_progress,
+            )
+            if note:
+                _emit(note)
+            adapter = ready_adapter
+            return adapter, None
+        except Exception as exc:
+            decompiler_err = str(exc)
+            return None, decompiler_err
+
+    def _jar_has_classes(jar_file: Path) -> bool:
+        try:
+            with zipfile.ZipFile(jar_file) as zf:
+                names = zf.namelist()
+                roots = _class_roots(names)
+                return any(_class_path(n, roots) is not None for n in names)
+        except (OSError, zipfile.BadZipFile):
+            return True
 
     for idx, req in enumerate(valid_reqs, 1):
         _emit(f"物化依赖 ({idx}/{len(valid_reqs)}) · {req.artifact_id}:{req.version}...")
@@ -832,13 +1117,50 @@ def materialize_dependency_jars(
             javap=resolved_jdk.javap,
         )
 
-        if decompiler_err is not None:
-            _record_gap(
-                req,
-                f"已获取 JAR ({fetch_src}) 但缺少反编译器（{decompiler_err}）——"
-                "请配置 --decompiler 或 CORVUS_VINEFLOWER_JAR / CORVUS_CFR_JAR",
-            )
-            continue
+        # 1. Prefer real `-sources.jar` (zero decompilation needed when published or cached)
+        src_hit = resolve_or_fetch_sources_jar(
+            resolved_maven,
+            req.group_id,
+            req.artifact_id,
+            req.version,
+            repositories,
+        )
+        if src_hit is not None:
+            src_jar, src_label = src_hit
+            _emit(f"提取源码包 ({idx}/{len(valid_reqs)}) · {req.artifact_id}:{req.version} ({src_label})...")
+            try:
+                info = extract_sources_jar_into_run(
+                    store,
+                    run_dir,
+                    art,
+                    src_jar,
+                    adjacent_pom=pom_path,
+                    group_id=req.group_id,
+                    artifact_id=req.artifact_id,
+                    version=req.version,
+                    source=src_label,
+                    reason=req.reason,
+                )
+                report.materialized.append(info)
+                existing_records.append(info.to_dict())
+                continue
+            except Exception:
+                pass
+
+        # 2. Otherwise decompile `.class` bytecode (auto-provisioning Vineflower/CFR on demand if needed)
+        frozen_path = frozen_artifact_path(run_dir / "artifacts", art)
+        has_classes = _jar_has_classes(frozen_path)
+        ready_adapter = adapter or DecompilerAdapter.from_config(config)
+        if has_classes:
+            ensured, err = _ensure_adapter()
+            if err is not None or ensured is None:
+                _record_gap(
+                    req,
+                    f"已获取 JAR ({fetch_src}) 但缺少反编译器（{err}）——"
+                    "请配置 --decompiler 或 CORVUS_VINEFLOWER_JAR / CORVUS_CFR_JAR",
+                )
+                continue
+            ready_adapter = ensured
 
         _emit(f"反编译依赖 ({idx}/{len(valid_reqs)}) · {req.artifact_id}:{req.version} ({fetch_src})...")
         try:
@@ -846,7 +1168,7 @@ def materialize_dependency_jars(
                 store,
                 run_dir,
                 art,
-                adapter,
+                ready_adapter,
                 adjacent_pom=pom_path,
                 group_id=req.group_id,
                 artifact_id=req.artifact_id,

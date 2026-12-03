@@ -1113,3 +1113,278 @@ public class ExecController {
     assert res_bad.exit_code != 0 and "invalid --maven-mode" in res_bad.output
     res_ok = runner.invoke(app, ["recon", "--no-fetch-deps", "--no-audit", "-w", str(ws_art)])
     assert res_ok.exit_code == 0, res_ok.output
+
+
+# ---------------------------------------------------------------- 10. Auto-decompiler JDK matching & SHA-256
+
+def _make_versioned_fake_jdk(tmp_path: Path, name: str, java_ver: str) -> Path:
+    jdk_home = tmp_path / name
+    bin_dir = jdk_home / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = FAKE_DECOMPILER_JAVA.replace("__PYTHON__", sys.executable).replace(
+        'openjdk version "17.0.11"',
+        f'openjdk version "{java_ver}"',
+    )
+    java = bin_dir / "java"
+    java.write_text(script, encoding="utf-8")
+    java.chmod(0o755)
+    javap = bin_dir / "javap"
+    javap.write_text("#!/bin/sh\necho 'javap'\n", encoding="utf-8")
+    javap.chmod(0o755)
+    return jdk_home
+
+
+def test_auto_decompiler_jdk_selection_and_sha256_verification(tmp_path: Path, monkeypatch):
+    import hashlib
+    from corvus.config import parse_java_major_version
+    from corvus.tools import decompiler as dec_mod
+
+    assert parse_java_major_version("1.8.0_472") == 8
+    assert parse_java_major_version("17.0.11") == 17
+    assert parse_java_major_version("21.0.2") == 21
+
+    monkeypatch.delenv("CORVUS_VINEFLOWER_JAR", raising=False)
+    monkeypatch.delenv("CORVUS_CFR_JAR", raising=False)
+
+    tools_dir = tmp_path / "corvus-tools"
+    monkeypatch.setenv("CORVUS_TOOLS_DIR", str(tools_dir))
+
+    vf_bytes = _zip_bytes({"META-INF/MANIFEST.MF": "Manifest-Version: 1.0\nName: vineflower\n"})
+    cfr_bytes = _zip_bytes({"META-INF/MANIFEST.MF": "Manifest-Version: 1.0\nName: cfr\n"})
+    vf_sha = hashlib.sha256(vf_bytes).hexdigest()
+    cfr_sha = hashlib.sha256(cfr_bytes).hexdigest()
+
+    fake_specs = {
+        "vineflower": {
+            **dec_mod.DECOMPILER_SPECS["vineflower"],
+            "sha256": vf_sha,
+            "urls": ("https://mock.local/vineflower-1.10.1.jar",),
+        },
+        "cfr": {
+            **dec_mod.DECOMPILER_SPECS["cfr"],
+            "sha256": cfr_sha,
+            "urls": ("https://mock.local/cfr-0.152.jar",),
+        },
+    }
+    monkeypatch.setattr(dec_mod, "DECOMPILER_SPECS", fake_specs)
+
+    # 1) SHA-256 mismatch MUST be rejected
+    class _BadResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b"tampered-bytes"
+
+    monkeypatch.setattr(dec_mod.urllib.request, "urlopen", lambda req, timeout=60: _BadResp())
+    jdk8 = _make_versioned_fake_jdk(tmp_path, "jdk8", "1.8.0_472")
+    monkeypatch.setattr(dec_mod, "find_jdk_min_major", lambda min_major=17: None)
+
+    cfg_bad = CorvusConfig(maven=MavenConfig(local_repo=str(tmp_path / "m2"), gradle_cache=str(tmp_path / "gr")))
+    cfg_bad.jdk.home = str(jdk8)
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        dec_mod.ensure_decompiler_ready(cfg_bad, allow_download=True)
+
+    # 2) Valid mocked downloads: JDK 8 (no local JDK 17+) auto-selects CFR 0.152
+    downloads: list[str] = []
+
+    class _GoodResp:
+        def __init__(self, data: bytes):
+            self._data = data
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return self._data
+
+    def _fake_urlopen(req, timeout=60):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        downloads.append(url)
+        if "cfr" in url:
+            return _GoodResp(cfr_bytes)
+        return _GoodResp(vf_bytes)
+
+    monkeypatch.setattr(dec_mod.urllib.request, "urlopen", _fake_urlopen)
+
+    cfg8 = CorvusConfig(maven=MavenConfig(local_repo=str(tmp_path / "m2"), gradle_cache=str(tmp_path / "gr")))
+    cfg8.jdk.home = str(jdk8)
+    ad8, note8 = dec_mod.ensure_decompiler_ready(cfg8, allow_download=True)
+    assert ad8._default_engine() == "cfr"
+    assert note8 is not None and "cfr" in note8 and "auto_download" in note8
+    assert (tools_dir / "cfr-0.152.jar").is_file()
+    assert cfg8.tools["decompiler"]["cfr_jar"] == str((tools_dir / "cfr-0.152.jar").resolve())
+
+    # 3) On a fresh cache with JDK 17, auto-selects Vineflower 1.10.1
+    tools_dir_17 = tmp_path / "corvus-tools-17"
+    monkeypatch.setenv("CORVUS_TOOLS_DIR", str(tools_dir_17))
+    jdk17 = _make_versioned_fake_jdk(tmp_path, "jdk17", "17.0.11")
+    cfg17 = CorvusConfig(maven=MavenConfig(local_repo=str(tmp_path / "m2"), gradle_cache=str(tmp_path / "gr")))
+    cfg17.jdk.home = str(jdk17)
+    ad17, note17 = dec_mod.ensure_decompiler_ready(cfg17, allow_download=True)
+    assert ad17._default_engine() == "vineflower"
+    assert note17 is not None and "vineflower" in note17
+    assert (tools_dir_17 / "vineflower-1.10.1.jar").is_file()
+
+    # 4) Second call hits tools_cache with ZERO extra HTTP downloads
+    dl_before = len(downloads)
+    cfg17_again = CorvusConfig(maven=MavenConfig(local_repo=str(tmp_path / "m2"), gradle_cache=str(tmp_path / "gr")))
+    cfg17_again.jdk.home = str(jdk17)
+    ad17_cached, _ = dec_mod.ensure_decompiler_ready(cfg17_again, allow_download=True)
+    assert ad17_cached._default_engine() == "vineflower"
+    assert len(downloads) == dl_before
+
+    # 5) Default JDK 8 (not pinned) + local JDK 17 discoverable -> auto-picks Vineflower + pairs local JDK 17!
+    tools_dir_pair = tmp_path / "corvus-tools-pair"
+    monkeypatch.setenv("CORVUS_TOOLS_DIR", str(tools_dir_pair))
+    monkeypatch.setattr(dec_mod, "find_jdk_min_major", lambda min_major=17: (jdk17, 17))
+    monkeypatch.setattr(dec_mod, "detect_jdk_version", lambda *a, **kw: "1.8.0_472")
+    cfg_pair = CorvusConfig(maven=MavenConfig(local_repo=str(tmp_path / "m2"), gradle_cache=str(tmp_path / "gr")))
+    ad_pair, note_pair = dec_mod.ensure_decompiler_ready(cfg_pair, allow_download=True)
+    assert ad_pair._default_engine() == "vineflower"
+    assert cfg_pair.tools["decompiler"]["jdk"] == str(jdk17)
+    assert note_pair is not None and "vineflower" in note_pair
+
+
+# ---------------------------------------------------------------- 11. -sources.jar preferred over decompiler
+
+def test_sources_jar_preferred_over_decompiler(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("CORVUS_VINEFLOWER_JAR", raising=False)
+    monkeypatch.delenv("CORVUS_CFR_JAR", raising=False)
+    monkeypatch.setenv("CORVUS_TOOLS_DIR", str(tmp_path / "empty-tools"))
+
+    m2_repo = tmp_path / "m2"
+    jar_dir = m2_repo / "org" / "acme" / "oss" / "oss-web-starter" / "1.0.0"
+    jar_dir.mkdir(parents=True)
+
+    # Binary JAR has `.class` + resource, while `-sources.jar` has real `.java` source!
+    (jar_dir / "oss-web-starter-1.0.0.jar").write_bytes(_zip_bytes({
+        "org/acme/oss/ReportController.class": b"\xca\xfe\xba\xbe\x00\x00\x00\x3d",
+        "application-oss.yml": "oss:\n  enabled: true\n",
+    }))
+    (jar_dir / "oss-web-starter-1.0.0-sources.jar").write_bytes(_zip_bytes({
+        "org/acme/oss/ReportController.java": """\
+package org.acme.oss;
+
+import java.sql.Connection;
+import java.sql.Statement;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class ReportController {
+    private Connection conn;
+
+    @GetMapping("/oss/query")
+    public String query(@RequestParam String q) throws Exception {
+        Statement st = conn.createStatement();
+        st.executeQuery("SELECT * FROM items WHERE name = '" + q + "'");
+        return "ok";
+    }
+}
+""",
+    }))
+    (jar_dir / "oss-web-starter-1.0.0.pom").write_text(
+        "<project><groupId>org.acme.oss</groupId><artifactId>oss-web-starter</artifactId><version>1.0.0</version></project>",
+        encoding="utf-8",
+    )
+
+    # NO decompiler configured and mode=local_only -> MUST succeed purely from `-sources.jar`!
+    store, run_dir, src_root, cfg, skills = _setup_run(
+        tmp_path,
+        {
+            "pom.xml": """\
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <dependencies>
+    <dependency>
+      <groupId>org.acme.oss</groupId>
+      <artifactId>oss-web-starter</artifactId>
+      <version>1.0.0</version>
+    </dependency>
+  </dependencies>
+</project>
+""",
+            "src/main/java/org/acme/App.java": "package org.acme; public class App {}\n",
+        },
+        ["sql-injection"],
+        maven_cfg=MavenConfig(local_repo=str(m2_repo), gradle_cache=str(tmp_path / "empty-gr"), mode="local_only"),
+    )
+    try:
+        mock = MockAgentAdapter()
+        mock.add("recon", {
+            "conventions": [],
+            "active_references": {},
+            "discovery_rules": {},
+            "extra_targets": [],
+            "missing_dependency_jars": [
+                {"group_id": "org.acme.oss", "artifact_id": "oss-web-starter", "version": "1.0.0", "reason": "oss starter"}
+            ],
+            "evidence": [],
+        })
+        broker = ToolBroker(RunContext(store, "run_001", src_root, run_dir), adapters=default_adapters(cfg, store=store))
+        sched = BlackboardScheduler(store, run_dir, cfg, skills, {"default": mock}, broker, run_id="run_001")
+        sched.run_recon(audit_coverage=False)
+
+        assert sched.last_recon_summary is not None
+        assert not sched.last_recon_summary.dependency_gaps
+        assert sched.last_recon_summary.materialized_jar_details[0]["source"] == "m2_sources"
+        assert any("ReportController#query" in e.symbol_id for e in q_entries(store))
+        retained = [u for u in store.list_units(skill_id="sql-injection") if u.applicable and u.status != UnitStatus.not_applicable]
+        assert len(retained) >= 1
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------- 12. Zero-flag `corvus init` auto-provisioning
+
+def test_init_auto_provisions_decompiler_without_flags(tmp_path: Path, monkeypatch):
+    import hashlib
+    from corvus.tools import decompiler as dec_mod
+
+    monkeypatch.delenv("CORVUS_VINEFLOWER_JAR", raising=False)
+    monkeypatch.delenv("CORVUS_CFR_JAR", raising=False)
+    tools_dir = tmp_path / "auto-tools"
+    monkeypatch.setenv("CORVUS_TOOLS_DIR", str(tools_dir))
+
+    jdk17 = _make_versioned_fake_jdk(tmp_path, "jdk17", "17.0.11")
+    vf_bytes = _zip_bytes({"META-INF/MANIFEST.MF": "Manifest-Version: 1.0\n"})
+    fake_specs = {
+        **dec_mod.DECOMPILER_SPECS,
+        "vineflower": {
+            **dec_mod.DECOMPILER_SPECS["vineflower"],
+            "sha256": hashlib.sha256(vf_bytes).hexdigest(),
+            "urls": ("https://mock.local/vineflower-1.10.1.jar",),
+        },
+    }
+    monkeypatch.setattr(dec_mod, "DECOMPILER_SPECS", fake_specs)
+
+    class _Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return vf_bytes
+
+    monkeypatch.setattr(dec_mod.urllib.request, "urlopen", lambda req, timeout=60: _Resp())
+
+    # Thin wrapper repo initialized with ZERO `--decompiler` flag -> auto-provisions & saves to corvus.yaml!
+    repo = tmp_path / "thin-auto"
+    _write_files(repo, {
+        "pom.xml": """\
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <dependencies>
+    <dependency>
+      <groupId>org.acme.bi</groupId>
+      <artifactId>chat2bi-starter</artifactId>
+      <version>1.2.0</version>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        "src/main/java/org/acme/App.java": "package org.acme; public class App {}\n",
+    })
+    ws = tmp_path / "ws-auto"
+    res = runner.invoke(
+        app,
+        ["init", str(repo), "--jdk", str(jdk17), "--skills", "sql-injection", "-w", str(ws)],
+    )
+    assert res.exit_code == 0, res.output
+    assert "auto-provisioned vineflower" in res.output
+    run_dir = ws / (ws / "current").read_text(encoding="utf-8").strip()
+    saved_cfg = load_config(run_dir / "corvus.yaml")
+    assert saved_cfg.tools["decompiler"]["vineflower_jar"] == str((tools_dir / "vineflower-1.10.1.jar").resolve())
+

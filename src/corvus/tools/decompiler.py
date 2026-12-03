@@ -11,6 +11,7 @@ and only `decompile.find` (class names) and `javap` keep working.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 import fnmatch
 import hashlib
 import io
@@ -22,19 +23,277 @@ import stat
 import subprocess
 import tempfile
 from typing import Any
+import urllib.error
+import urllib.request
 import zipfile
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .. import __version__
 from ..artifacts import ClassEntry, frozen_artifact_path, index_classes, read_class, sha256_file
-from ..config import detect_jdk_version, jdk_env, normalize_jdk_home, resolve_jdk
+from ..config import (
+    detect_jdk_version,
+    find_jdk_min_major,
+    jdk_env,
+    normalize_jdk_home,
+    parse_java_major_version,
+    resolve_jdk,
+    resolve_maven,
+    save_config,
+)
 from ..models import SnapshotFile
 from .protocol import OperationSpec, PrepareResult, RunContext, ToolHealth, ToolOutput
 
 SOURCE_ENGINES = ("vineflower", "cfr")               # default first, fallback second
 ENGINE_SUFFIX = {"vineflower": ".java", "cfr": ".java", "javap": ".javap"}
 DECOMPILED_DIR = "decompiled"
+
+# Pinned official decompiler artifacts with Maven Central SHA-256 digests for safe auto-provisioning.
+DECOMPILER_SPECS: dict[str, dict[str, Any]] = {
+    "vineflower": {
+        "group_id": "org.vineflower",
+        "artifact_id": "vineflower",
+        "version": "1.10.1",
+        "filename": "vineflower-1.10.1.jar",
+        "sha256": "b9b208e50793b64657a6b6292067526613f549de7405f9243624b02f4276e409",
+        "min_java": 17,
+        "urls": (
+            "https://repo1.maven.org/maven2/org/vineflower/vineflower/1.10.1/vineflower-1.10.1.jar",
+            "https://maven.aliyun.com/repository/public/org/vineflower/vineflower/1.10.1/vineflower-1.10.1.jar",
+        ),
+    },
+    "cfr": {
+        "group_id": "org.benf",
+        "artifact_id": "cfr",
+        "version": "0.152",
+        "filename": "cfr-0.152.jar",
+        "sha256": "f686e8f3ded377d7bc87d216a90e9e9512df4156e75b06c655a16648ae8765b2",
+        "min_java": 8,
+        "urls": (
+            "https://repo1.maven.org/maven2/org/benf/cfr/0.152/cfr-0.152.jar",
+            "https://maven.aliyun.com/repository/public/org/benf/cfr/0.152/cfr-0.152.jar",
+        ),
+    },
+}
+
+
+def corvus_tools_dir() -> Path:
+    """Return the local Corvus tool cache directory (`$CORVUS_TOOLS_DIR` or `~/.corvus/tools`)."""
+    raw = os.environ.get("CORVUS_TOOLS_DIR")
+    if raw and raw.strip():
+        return Path(raw.strip()).expanduser()
+    return Path.home() / ".corvus" / "tools"
+
+
+def discover_cached_decompiler(engine: str) -> Path | None:
+    """Look up an already-cached decompiler JAR in `corvus_tools_dir()` without any network I/O."""
+    spec = DECOMPILER_SPECS.get(engine)
+    if spec is None:
+        return None
+    tools_dir = corvus_tools_dir()
+    try:
+        if not tools_dir.is_dir():
+            return None
+        pinned = tools_dir / spec["filename"]
+        if pinned.is_file() and zipfile.is_zipfile(pinned):
+            return pinned
+        for cand in sorted(tools_dir.glob(f"{engine}*.jar"), reverse=True):
+            if cand.is_file() and zipfile.is_zipfile(cand):
+                return cand
+    except OSError:
+        return None
+    return None
+
+
+def _verify_and_stage_decompiler_jar(data: bytes, target: Path, expected_sha256: str) -> Path:
+    actual_sha = hashlib.sha256(data).hexdigest().lower()
+    if actual_sha != expected_sha256.lower():
+        raise RuntimeError(
+            f"SHA-256 mismatch for {target.name}: expected {expected_sha256[:16]}..., got {actual_sha[:16]}..."
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = target.with_name(f"{target.name}.{os.getpid()}.part")
+    try:
+        staged.write_bytes(data)
+        if not zipfile.is_zipfile(staged):
+            raise RuntimeError(f"downloaded {target.name} is not a valid ZIP/JAR archive")
+        os.replace(staged, target)
+    except Exception:
+        staged.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _provision_decompiler_jar(
+    engine: str,
+    config,
+    *,
+    allow_download: bool = True,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple[Path, str]:
+    """Locate or safely download a pinned decompiler JAR into `corvus_tools_dir()`.
+
+    Resolution order:
+      1. `corvus_tools_dir()` (`~/.corvus/tools/`)
+      2. Local Maven (`~/.m2/repository`) / Gradle cache (`~/.gradle/caches/modules-2/files-2.1`)
+      3. Direct HTTPS download from Maven Central / Aliyun mirror with strict SHA-256 verification
+    """
+    spec = DECOMPILER_SPECS[engine]
+    if cached := discover_cached_decompiler(engine):
+        return cached, "tools_cache"
+
+    target = corvus_tools_dir() / spec["filename"]
+    resolved_maven = resolve_maven(config)
+    g_parts = spec["group_id"].split(".")
+    a_id = spec["artifact_id"]
+    ver = spec["version"]
+
+    # Check local Maven ~/.m2 and Gradle caches first (zero network)
+    local_candidates: list[tuple[Path, str]] = [
+        (resolved_maven.local_repo.joinpath(*g_parts) / a_id / ver / f"{a_id}-{ver}.jar", "m2_cache"),
+    ]
+    try:
+        gr_base = resolved_maven.gradle_cache / spec["group_id"] / a_id / ver
+        if gr_base.is_dir():
+            for cand in sorted(gr_base.glob(f"*/{a_id}-{ver}.jar")):
+                local_candidates.append((cand, "gradle_cache"))
+    except OSError:
+        pass
+
+    for cand_path, src_label in local_candidates:
+        try:
+            if cand_path.is_file() and zipfile.is_zipfile(cand_path):
+                data = cand_path.read_bytes()
+                if hashlib.sha256(data).hexdigest().lower() == spec["sha256"].lower():
+                    try:
+                        _verify_and_stage_decompiler_jar(data, target, spec["sha256"])
+                        return target, src_label
+                    except OSError:
+                        return cand_path, src_label
+        except OSError:
+            continue
+
+    if not allow_download:
+        raise RuntimeError(
+            f"decompiler {engine} ({spec['filename']}) not cached in {corvus_tools_dir()} "
+            f"and automatic download is disabled"
+        )
+
+    if on_progress is not None:
+        try:
+            on_progress(f"自动获取反编译器 {engine} {ver}...")
+        except Exception:
+            pass
+
+    errors: list[str] = []
+    for url in spec["urls"]:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": f"corvus/{__version__}"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = resp.read()
+            staged = _verify_and_stage_decompiler_jar(data, target, spec["sha256"])
+            return staged, "auto_download"
+        except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
+            errors.append(f"{url}: {exc}")
+
+    raise RuntimeError(f"failed to auto-download {engine} {ver}: {'; '.join(errors)[:300]}")
+
+
+def ensure_decompiler_ready(
+    config,
+    *,
+    preferred_engine: str | None = None,
+    allow_download: bool = True,
+    run_dir: Path | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple["DecompilerAdapter", str | None]:
+    """Ensure a JDK-compatible Java decompiler engine is ready on demand (zero CLI flags required).
+
+    - Respects explicit `--decompiler` / `corvus.yaml` / `CORVUS_*_JAR` / `~/.corvus/tools/` caches first.
+    - Auto-selects Vineflower (1.10.1) when JDK 17+ is active or locally discoverable (without overriding
+      an explicitly pinned JDK); otherwise auto-selects CFR (0.152) which runs natively on JDK 8+.
+    - Downloads pinned JARs into `~/.corvus/tools/` with strict SHA-256 verification when `allow_download=True`.
+    - Persists the resolved `tools.decompiler` block onto `config` (and `run_dir/corvus.yaml` when present).
+    """
+    adapter = DecompilerAdapter.from_config(config)
+    decompiler_cfg = dict(config.tools.get("decompiler", {}))
+    explicit_jdk = bool(
+        decompiler_cfg.get("jdk")
+        or decompiler_cfg.get("java_home")
+        or config.jdk.home
+        or config.jdk.active
+    )
+
+    resolved_jdk = resolve_jdk(config, tool_cfg=decompiler_cfg)
+    java_exec = resolved_jdk.java if Path(resolved_jdk.java).is_file() else shutil.which(resolved_jdk.java)
+    java_ver_str = detect_jdk_version(java_exec, home=resolved_jdk.home) if java_exec else None
+    java_major = parse_java_major_version(java_ver_str)
+
+    # Check if an already-configured/cached engine is ready AND compatible with active JDK
+    ready_engine: str | None = None
+    try:
+        cand = adapter._engine(preferred_engine)
+        min_java = DECOMPILER_SPECS.get(cand, {}).get("min_java", 8)
+        # If the user explicitly configured this jar, honor it; if it came from cache and JDK < min_java, re-evaluate.
+        explicitly_set = bool(
+            decompiler_cfg.get(f"{cand}_jar") or os.environ.get(f"CORVUS_{cand.upper()}_JAR")
+        )
+        if explicitly_set or java_major is None or java_major >= min_java:
+            ready_engine = cand
+    except ValueError:
+        ready_engine = None
+
+    if ready_engine is not None:
+        # Ensure persisted in config so downstream commands see the cached jar too
+        jar_path = adapter.engines.get(ready_engine)
+        if jar_path is not None and not decompiler_cfg.get(f"{ready_engine}_jar"):
+            decompiler_cfg[f"{ready_engine}_jar"] = str(jar_path.resolve())
+            decompiler_cfg.setdefault(
+                "engines", [ready_engine] + [e for e in SOURCE_ENGINES if e != ready_engine]
+            )
+            config.tools["decompiler"] = decompiler_cfg
+            if run_dir is not None and (Path(run_dir) / "corvus.yaml").is_file():
+                save_config(config, Path(run_dir) / "corvus.yaml")
+        return adapter, None
+
+    # Need to select a JDK-compatible engine and provision it on demand
+    if java_exec is None and explicit_jdk:
+        raise ValueError(f"no java executable found for configured JDK ({resolved_jdk.java})")
+
+    chosen_jdk_home: Path | None = None
+    if preferred_engine is not None:
+        chosen = preferred_engine
+        if chosen == "vineflower" and (java_major is None or java_major < 17) and not explicit_jdk:
+            if jdk17 := find_jdk_min_major(17):
+                chosen_jdk_home = jdk17[0]
+    else:
+        if java_major is not None and java_major >= 17:
+            chosen = "vineflower"
+        elif not explicit_jdk and (jdk17 := find_jdk_min_major(17)):
+            chosen = "vineflower"
+            chosen_jdk_home = jdk17[0]
+        else:
+            chosen = "cfr"
+
+    jar_path, prov_source = _provision_decompiler_jar(
+        chosen, config, allow_download=allow_download, on_progress=on_progress,
+    )
+    decompiler_cfg["engines"] = [chosen] + [e for e in SOURCE_ENGINES if e != chosen]
+    decompiler_cfg[f"{chosen}_jar"] = str(jar_path.resolve())
+    if chosen_jdk_home is not None:
+        decompiler_cfg["jdk"] = str(chosen_jdk_home)
+    config.tools["decompiler"] = decompiler_cfg
+
+    if run_dir is not None and (Path(run_dir) / "corvus.yaml").is_file():
+        save_config(config, Path(run_dir) / "corvus.yaml")
+
+    new_adapter = DecompilerAdapter.from_config(config)
+    # Final verification that java + chosen engine are ready
+    new_adapter._engine(chosen)
+    note = f"auto-provisioned {chosen} ({prov_source}: {jar_path.name})"
+    if chosen_jdk_home is not None:
+        note += f" using local JDK {chosen_jdk_home}"
+    return new_adapter, note
 
 
 def infer_decompiler_engine(jar_path: Path | str) -> str:
@@ -187,19 +446,35 @@ class DecompilerAdapter:
     def from_config(cls, config) -> "DecompilerAdapter":
         """From `corvus.yaml`: `jdk.*` and `tools.decompiler.{engines, <engine>_jar, jdk, java_home, java, javap}`.
 
-        A jar path may also come from the environment variable `CORVUS_<ENGINE>_JAR`.
-        When `tools.decompiler.engines` is omitted, both built-in source engines
-        (`vineflower`, `cfr`) are checked so env vars work without manual YAML edits.
+        Jar lookup order per engine:
+          1. `corvus.yaml` `tools.decompiler.<engine>_jar`
+          2. Environment variable `CORVUS_<ENGINE>_JAR`
+          3. Local cache directory (`$CORVUS_TOOLS_DIR` or `~/.corvus/tools/`)
         """
         decompiler = config.tools.get("decompiler", {})
         explicit = "engines" in decompiler and decompiler.get("engines") is not None
         names = list(decompiler["engines"]) if explicit else list(SOURCE_ENGINES)
-        engines = {
-            name: jar for name in names
-            if (jar := decompiler.get(f"{name}_jar") or os.environ.get(f"CORVUS_{name.upper()}_JAR"))
-        }
+        engines: dict[str, Path | str] = {}
+        for name in names:
+            jar = (
+                decompiler.get(f"{name}_jar")
+                or os.environ.get(f"CORVUS_{name.upper()}_JAR")
+                or discover_cached_decompiler(name)
+            )
+            if jar:
+                engines[name] = jar
         resolved = resolve_jdk(config, tool_cfg=decompiler)
-        default_engine = names[0] if (explicit and names) else next((n for n in names if n in engines), None)
+        if explicit and names:
+            default_engine = names[0]
+        else:
+            default_engine = next((n for n in names if n in engines), None)
+            # When engines are auto-discovered and active Java < 17, prefer CFR over Vineflower
+            if default_engine == "vineflower" and "cfr" in engines:
+                java_exec = resolved.java if Path(resolved.java).is_file() else shutil.which(resolved.java)
+                ver = detect_jdk_version(java_exec, home=resolved.home) if java_exec else None
+                major = parse_java_major_version(ver)
+                if major is not None and major < 17:
+                    default_engine = "cfr"
         return cls(
             engines,
             default_engine=default_engine,

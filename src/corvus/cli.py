@@ -226,7 +226,12 @@ def init(
     from .prefilter import generate_and_prefilter_units
     from .snapshot import freeze_skills_snapshot, freeze_source_snapshot
     from .tools import DecompilerAdapter, RunContext
-    from .tools.decompiler import SOURCE_ENGINES, infer_decompiler_engine
+    from .tools.decompiler import (
+        SOURCE_ENGINES,
+        discover_cached_decompiler,
+        ensure_decompiler_ready,
+        infer_decompiler_engine,
+    )
 
     target_path = repo.resolve()
     is_archive = target_path.is_file()
@@ -297,9 +302,17 @@ def init(
             for eng in SOURCE_ENGINES
             if (val := os.environ.get(f"CORVUS_{eng.upper()}_JAR"))
         }
+        cached_jars = {
+            eng: str(cached.resolve())
+            for eng in SOURCE_ENGINES
+            if eng not in env_jars and f"{eng}_jar" not in decompiler_cfg
+            and (cached := discover_cached_decompiler(eng)) is not None
+        }
         if normalized_engine is not None:
             decompiler_cfg["engines"] = [normalized_engine]
         for eng, jar_path in env_jars.items():
+            decompiler_cfg.setdefault(f"{eng}_jar", jar_path)
+        for eng, jar_path in cached_jars.items():
             decompiler_cfg.setdefault(f"{eng}_jar", jar_path)
         if env_jars and "engines" not in decompiler_cfg:
             decompiler_cfg["engines"] = [eng for eng in SOURCE_ENGINES if eng in env_jars]
@@ -325,6 +338,7 @@ def init(
         _fail(str(exc))
 
     decompiler_adapter = DecompilerAdapter.from_config(cfg)
+    auto_decompiler_note: str | None = None
     if is_archive:
         with zipfile.ZipFile(target_path) as probe_archive:
             probe_names = probe_archive.namelist()
@@ -332,8 +346,12 @@ def init(
             has_classes = any(_class_path(name, probe_roots) is not None for name in probe_names) or bool(include_libs)
         if has_classes:
             try:
-                decompiler_adapter._engine(normalized_engine)
-            except ValueError as exc:
+                decompiler_adapter, auto_decompiler_note = ensure_decompiler_ready(
+                    cfg,
+                    preferred_engine=normalized_engine,
+                    allow_download=(resolved_maven.mode == "download"),
+                )
+            except (ValueError, RuntimeError) as exc:
                 _fail(
                     f"auditing a .jar/.war archive requires a Java decompiler (Vineflower or CFR) and `java`: {exc}. "
                     "Pass --decompiler /path/to/vineflower.jar (or cfr.jar), or set CORVUS_VINEFLOWER_JAR / CORVUS_CFR_JAR."
@@ -408,9 +426,16 @@ def init(
                     from .deps_fetcher import decompile_artifact_into_run, load_materialized_deps, save_materialized_deps
                     engine_ready = False
                     try:
-                        decompiler_adapter._engine(normalized_engine)
+                        decompiler_adapter, auto_note = ensure_decompiler_ready(
+                            cfg,
+                            preferred_engine=normalized_engine,
+                            allow_download=(resolved_maven.mode == "download"),
+                            run_dir=run_dir,
+                        )
+                        if auto_note:
+                            auto_decompiler_note = auto_note
                         engine_ready = True
-                    except ValueError:
+                    except (ValueError, RuntimeError):
                         engine_ready = False
                     if engine_ready:
                         total_java = 0
@@ -472,6 +497,19 @@ def init(
                         low_a = a.lower()
                         if any(tok in low_a for tok in ("starter", "core", "sdk", "module", "plugin", "engine", "bi")):
                             thin_repo_starters.append(dep_sym.signature)
+                # Thin wrapper repo detected: pre-provision JDK-compatible decompiler on demand (non-fatal if offline)
+                if thin_repo_starters and resolved_maven.mode == "download":
+                    try:
+                        decompiler_adapter, auto_note = ensure_decompiler_ready(
+                            cfg,
+                            preferred_engine=normalized_engine,
+                            allow_download=True,
+                            run_dir=run_dir,
+                        )
+                        if auto_note:
+                            auto_decompiler_note = auto_note
+                    except Exception:
+                        pass
             inherited = None
             if base_dir:
                 from .incremental import apply_incremental_inheritance
@@ -503,6 +541,8 @@ def init(
     if mvn or maven_settings or maven_mode or cfg.maven.bin or cfg.maven.home or cfg.maven.active:
         mvn_ver = detect_maven_version(resolved_maven.bin, java_home=resolved_jdk.home) or "unknown"
         console.print(f"  maven: {mvn_ver} · {resolved_maven.bin} · mode={resolved_maven.mode} ({resolved_maven.source})")
+    if auto_decompiler_note:
+        console.print(f"  decompiler: {auto_decompiler_note}")
     if registered_artifacts:
         console.print(f"  artifacts: {len(registered_artifacts)} registered · {decompile_note}")
     if archive_stats is not None and archive_stats.own_classes == 0 and archive_stats.included_lib_jars == 0:

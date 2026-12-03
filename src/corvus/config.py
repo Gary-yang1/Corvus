@@ -194,6 +194,19 @@ def jdk_env(home: Path | str | None) -> dict[str, str] | None:
     return env
 
 
+def parse_java_major_version(version_str: str | None) -> int | None:
+    """Parse major Java feature version from strings like `1.8.0_472` (-> 8), `17.0.11` (-> 17), `21` (-> 21)."""
+    if not version_str:
+        return None
+    m = re.search(r"(\d+)(?:\.(\d+))?", version_str.strip())
+    if not m:
+        return None
+    first = int(m.group(1))
+    if first == 1 and m.group(2):
+        return int(m.group(2))
+    return first
+
+
 def detect_jdk_version(java_bin: str, home: Path | str | None = None) -> str | None:
     """Run `<java> -version` and return the quoted version string (or None when unavailable)."""
     executable = java_bin if Path(java_bin).is_file() else shutil.which(java_bin)
@@ -314,14 +327,34 @@ def apply_jdk_choice(cfg: CorvusConfig, value: str) -> CorvusConfig:
 
 
 def discover_local_jdks() -> dict[str, Path]:
-    """Scan common macOS / Linux / SDKMAN JDK locations for user convenience (best-effort)."""
+    """Scan common macOS / Linux / SDKMAN / jenv / Homebrew JDK locations (best-effort)."""
     roots = (
         Path("/Library/Java/JavaVirtualMachines"),
         Path.home() / "Library" / "Java" / "JavaVirtualMachines",
         Path("/usr/lib/jvm"),
         Path.home() / ".sdkman" / "candidates" / "java",
+        Path.home() / ".jenv" / "versions",
+        Path.home() / ".asdf" / "installs" / "java",
+        Path.home() / ".mise" / "installs" / "java",
     )
     found: dict[str, Path] = {}
+    seen_resolved: set[Path] = set()
+
+    def _add(label: str, raw_path: Path) -> None:
+        try:
+            candidate = normalize_jdk_home(raw_path)
+            java_bin = candidate / "bin" / "java"
+            if not java_bin.is_file():
+                return
+            resolved = candidate.resolve()
+            if resolved in seen_resolved:
+                return
+            seen_resolved.add(resolved)
+            key = label if label not in found else f"{label}-{len(found) + 1}"
+            found[key] = resolved
+        except OSError:
+            return
+
     for root in roots:
         try:
             if not root.is_dir():
@@ -330,12 +363,31 @@ def discover_local_jdks() -> dict[str, Path]:
         except OSError:
             continue
         for entry in entries:
-            if entry.name == "current":
+            if entry.name in ("current", "system"):
                 continue
-            candidate = normalize_jdk_home(entry)
-            if (candidate / "bin" / "java").is_file():
-                found[entry.name] = candidate
+            _add(entry.name, entry)
+
+    for brew_root in (Path("/opt/homebrew/opt"), Path("/usr/local/opt")):
+        try:
+            if not brew_root.is_dir():
+                continue
+            for entry in sorted(brew_root.glob("openjdk*")):
+                _add(entry.name, entry / "libexec" / "openjdk.jdk")
+        except OSError:
+            continue
     return found
+
+
+def find_jdk_min_major(min_major: int = 17) -> tuple[Path, int] | None:
+    """Return `(jdk_home, major_version)` for the highest local JDK with major >= `min_major`."""
+    best: tuple[int, Path] | None = None
+    for _, home in discover_local_jdks().items():
+        ver = detect_jdk_version(str(home / "bin" / "java"), home=home)
+        major = parse_java_major_version(ver)
+        if major is not None and major >= min_major:
+            if best is None or major > best[0]:
+                best = (major, home)
+    return (best[1], best[0]) if best is not None else None
 
 
 @dataclass(frozen=True)
