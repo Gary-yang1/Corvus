@@ -27,6 +27,7 @@ from corvus.config import (
 )
 from corvus.deps_fetcher import (
     DependencyJarRequest,
+    _extract_mvn_error,
     extract_build_repositories,
     load_materialized_deps,
     materialize_dependency_jars,
@@ -990,6 +991,47 @@ def test_failure_gaps_and_encrypted_classes_never_silent(tmp_path: Path):
         assert not rep_disabled.materialized
         assert len(rep_disabled.gaps_created) == 1
         assert any("disabled" in f for f in rep_disabled.failed)
+
+        # 3) Re-recording identical failing dependency (e.g. Phase 2 -> Phase 3) MUST NOT crash with UNIQUE constraint
+        rep_repeat = materialize_dependency_jars(
+            store,
+            "run_001",
+            run_dir,
+            src_root,
+            cfg,
+            [DependencyJarRequest(group_id="org.acme", artifact_id="unreachable-private", version="9.9.9")],
+            mode_override="disabled",
+        )
+        assert not rep_repeat.materialized
+        assert ("org.acme", "unreachable-private") in rep_repeat.failed_coords
+
+        # 4) skip_coords skips coords that already failed earlier in the same recon run
+        rep_skipped = materialize_dependency_jars(
+            store,
+            "run_001",
+            run_dir,
+            src_root,
+            cfg,
+            [DependencyJarRequest(group_id="org.acme", artifact_id="unreachable-private", version="9.9.9")],
+            mode_override="disabled",
+            skip_coords=rep_repeat.failed_coords,
+        )
+        assert not rep_skipped.failed and not rep_skipped.gaps_created
+
+        # 5) Maven error extractor strips `-e/-X/[Help 1]` boilerplate and preserves real root cause
+        sample_mvn_out = """\
+[INFO] Scanning for projects...
+[ERROR] Failed to execute goal org.apache.maven.plugins:maven-dependency-plugin:3.7.0:get (default-cli) on project standalone-pom: Couldn't download artifact: org.jeecgframework.jimureport:jimureport-nosql-starter3:jar:2.5.0 was not found in https://maven.jeecg.org/nexus/content/repositories/jeecg
+[ERROR]
+[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+[ERROR] Re-run Maven using the -X switch to enable full debug logging.
+[ERROR]
+[ERROR] For more information about the errors and possible solutions, please read the following articles:
+[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/MojoExecutionException
+"""
+        extracted = _extract_mvn_error(sample_mvn_out, "")
+        assert "jimureport-nosql-starter3:jar:2.5.0 was not found" in extracted
+        assert "re-run Maven with the -e" not in extracted
     finally:
         store.close()
 

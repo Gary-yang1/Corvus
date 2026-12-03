@@ -677,12 +677,19 @@ def analyze_coverage_anomalies(
             failed_decompile_classes.append((parent_coord, failed_cls[:15]))
 
     # 7. Thin-repo unmaterialized business starter clue (when 0 JARs materialized so far)
+    existing_dep_gap_needs = [
+        g.need or "" for g in store.list_gaps() if g.type == "missing_artifact"
+    ]
     thin_repo_starters: list[str] = []
     if not mat_records and len(java_paths) <= 30:
         for dep_sym in dep_symbols:
             dg = str(dep_sym.details.get("group_id") or "").strip()
             da = str(dep_sym.details.get("artifact_id") or "").strip()
             if not dg or not da or is_generic_framework_group(dg):
+                continue
+            # Do not re-trigger Phase 3 on deps that Phase 2 already attempted & recorded a missing_artifact Gap for
+            ga_prefix = f"{dg}:{da}"
+            if any(ga_prefix in need for need in existing_dep_gap_needs):
                 continue
             low_a = da.lower()
             if any(tok in low_a for tok in ("starter", "core", "sdk", "module", "plugin", "engine", "bi")):

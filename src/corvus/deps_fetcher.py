@@ -161,6 +161,7 @@ class MaterializeReport:
     materialized: list[MaterializedJarInfo] = field(default_factory=list)
     rejected: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    failed_coords: set[tuple[str, str]] = field(default_factory=set)
     gaps_created: list[str] = field(default_factory=list)
 
 
@@ -428,6 +429,35 @@ def _find_in_gradle_cache(
         return None
 
 
+_MVN_BOILERPLATE_PREFIXES = (
+    "[ERROR] To see the full stack trace",
+    "[ERROR] Re-run Maven using",
+    "[ERROR] For more information about the errors",
+    "[ERROR] [Help ",
+    "To see the full stack trace",
+    "Re-run Maven using",
+    "For more information about the errors",
+    "[Help ",
+)
+
+
+def _extract_mvn_error(stdout: str, stderr: str) -> str:
+    """Extract substantive Maven error lines while stripping the standard `-e/-X/[Help 1]` boilerplate footer."""
+    raw_lines = [ln.strip() for ln in (stdout + "\n" + stderr).splitlines() if ln.strip()]
+    substantive = [
+        ln for ln in raw_lines
+        if ln not in ("[ERROR]", "[WARNING]", "[INFO]")
+        and not ln.startswith(_MVN_BOILERPLATE_PREFIXES)
+        and not ln.startswith("-> [Help ")
+    ]
+    error_lines = [
+        ln for ln in substantive
+        if ln.startswith("[ERROR]") or "Could not " in ln or "Failed to " in ln or "Exception" in ln
+    ]
+    chosen = error_lines[-4:] if error_lines else substantive[-6:]
+    return " | ".join(chosen)[:500] or "unknown Maven error"
+
+
 def _fetch_via_isolated_mvn(
     resolved_maven: ResolvedMaven,
     java_home: Path | None,
@@ -485,9 +515,8 @@ def _fetch_via_isolated_mvn(
             raise RuntimeError(f"failed to start Maven ({mvn_exec}): {exc}") from exc
 
     if proc.returncode != 0:
-        tail_lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()][-6:]
-        tail = " | ".join(tail_lines)[:400]
-        raise RuntimeError(f"mvn dependency:get exited {proc.returncode}: {tail}")
+        detail = _extract_mvn_error(proc.stdout or "", proc.stderr or "")
+        raise RuntimeError(f"mvn dependency:get exited {proc.returncode}: {detail}")
 
     found = _find_in_m2(local_repo, group_id, artifact_id, version)
     if found is None:
@@ -707,6 +736,7 @@ def materialize_dependency_jars(
     *,
     mode_override: str | None = None,
     decompiler_adapter: DecompilerAdapter | None = None,
+    skip_coords: set[tuple[str, str]] | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> MaterializeReport:
     """Validate, locate/fetch, freeze, and decompile missing business dependency JARs.
@@ -741,8 +771,13 @@ def materialize_dependency_jars(
         )
 
     existing_records = load_materialized_deps(run_dir)
+    skip_ga = set(skip_coords or ())
+    filtered_requests = [
+        req for req in requests
+        if (req.group_id.strip(), req.artifact_id.strip()) not in skip_ga
+    ]
     valid_reqs, rejected = validate_dependency_requests(
-        requests,
+        filtered_requests,
         store,
         already_materialized=existing_records,
         max_auto_jars=resolved_maven.max_auto_jars,
@@ -762,6 +797,7 @@ def materialize_dependency_jars(
         store.insert_gap(GapRecord(id=gid, type="missing_artifact", need=need))
         report.gaps_created.append(gid)
         report.failed.append(f"{req.coord}: {reason}")
+        report.failed_coords.add((req.group_id, req.artifact_id))
 
     # Verify decompiler availability up front before downloading/freezing JARs
     decompiler_err: str | None = None

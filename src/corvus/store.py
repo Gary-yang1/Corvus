@@ -580,7 +580,7 @@ class BlackboardStore:
         return self._select(VerificationRecord, "SELECT * FROM verifications ORDER BY rowid")
 
     def insert_gap(self, gap: GapRecord) -> None:
-        self._write("gaps", [gap])
+        self._write("gaps", [gap], conflict=("id",))
 
     def _ensure_gap_resolutions_table(self) -> None:
         has = self.conn.execute(

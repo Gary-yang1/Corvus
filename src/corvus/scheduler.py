@@ -839,6 +839,7 @@ class BlackboardScheduler:
         *,
         maven_mode: str | None = None,
         decompiler_adapter: DecompilerAdapter | None = None,
+        skip_dep_coords: set[tuple[str, str]] | None = None,
         on_progress: Callable[[str], None] | None = None,
         on_stream: Callable[[str], None] | None = None,
     ) -> tuple[DiscoveryRules, Path | None, bool, list[str], list[str], MaterializeReport]:
@@ -926,6 +927,7 @@ class BlackboardScheduler:
                         audit_parsed.missing_dependency_jars,
                         mode_override=maven_mode,
                         decompiler_adapter=decompiler_adapter,
+                        skip_coords=skip_dep_coords,
                         on_progress=on_progress,
                     )
                     if dep_report.materialized and audit_parsed.extra_rules.has_index_rules() and self.src_root.is_dir():
@@ -1263,6 +1265,7 @@ class BlackboardScheduler:
                         rejected_reasons,
                         maven_mode=maven_mode,
                         decompiler_adapter=decompiler_adapter,
+                        skip_dep_coords=p2_dep_report.failed_coords,
                         on_progress=on_progress,
                         on_stream=on_stream,
                     )
