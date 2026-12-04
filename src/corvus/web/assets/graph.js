@@ -239,7 +239,7 @@
     else if (viewName === "monitor") renderMonitorView();
     else if (viewName === "graph") {
       syncGraphView();
-      requestAnimationFrame(() => fit());
+      requestAnimationFrame(() => { if (selection) focusSelection(); else fit(); });
     } else if (viewName === "report") renderReportView();
     updateGlobalHeader();
   }
@@ -719,13 +719,13 @@
     for (const s of Object.values(summaries)) {
       const b = html("button", "◈ " + s.id + " (" + symbols[s.symbol].label + ")" + (supersededSummaries.has(s.id) ? " [已失效]" : ""), "chip summary-chip");
       b.type = "button";
-      b.addEventListener("click", () => { switchView("graph"); select({ type: "summary", id: s.id }); });
+      b.addEventListener("click", () => { switchView("graph"); select({ type: "summary", id: s.id }, { focus: true }); });
       jumpChips.append(b);
     }
     for (const f of computeFindings()) {
       const b = html("button", "⚑ " + f.id + " · " + f.skill + " (" + f.cases.length + " 入口)", "chip finding");
       b.type = "button";
-      b.addEventListener("click", () => { switchView("graph"); select({ type: "finding", id: f.id }); });
+      b.addEventListener("click", () => { switchView("graph"); select({ type: "finding", id: f.id }, { focus: true }); });
       jumpChips.append(b);
     }
     bbBody.append(jumpChips);
@@ -909,7 +909,7 @@
       editingSkillId = skillId;
     }
     switchView("graph");
-    select(selObj);
+    select(selObj, { focus: true });
   }
 
   function buildNeoExploreCard() {
@@ -1736,6 +1736,37 @@
   }
 
   let world = { width: 0, height: 0 };
+  const customNodePos = new Map();
+  let nodeDrag = null;
+  let drag = null;
+  let ignoreClick = false;
+  let spacePan = false;
+  const canvasWrap = $("canvas-wrap");
+
+  function customPosKey(nodeId) {
+    return activeSkillId + "|" + nodeId;
+  }
+  function hasCustomLayout() {
+    const prefix = activeSkillId + "|";
+    for (const key of customNodePos.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+  function syncResetLayoutBtn() {
+    const btn = $("reset-layout");
+    if (btn) btn.disabled = !hasCustomLayout();
+  }
+  function svgScale() {
+    const ctm = svg.getScreenCTM();
+    return (ctm && ctm.a) ? ctm.a : 1;
+  }
+  function clientToSvg(clientX, clientY) {
+    const ctm = svg.getScreenCTM();
+    if (!ctm) return { x: 0, y: 0 };
+    return new DOMPoint(clientX, clientY).matrixTransform(ctm.inverse());
+  }
+
   function layout() {
     const xs = [];
     let x = 24;
@@ -1743,9 +1774,10 @@
     world.width = x - GAP + 24;
     const byCol = [[], [], [], []];
     for (const n of nodes.values()) {
-      n.x = xs[n.col];
-      n.w = COLUMN_WIDTH[n.col];
-      byCol[n.col].push(n);
+      n.x = xs[n.col] ?? xs[0];
+      n.y = TOP;
+      n.w = COLUMN_WIDTH[n.col] ?? COLUMN_WIDTH[0];
+      (byCol[n.col] || byCol[0]).push(n);
     }
     const order = skillUnits().map((u) => u.entry_symbol);
     const placeEntries = (key) => {
@@ -1757,23 +1789,31 @@
     const placeRest = () => {
       for (let c = 1; c < 4; c++) {
         for (const n of byCol[c]) {
-          const ys = n.into.map((e) => e.from.y);
+          const ys = n.into.map((e) => e.from.y).filter(Number.isFinite);
           n.bary = ys.length ? ys.reduce((s, v) => s + v, 0) / ys.length : TOP;
         }
         byCol[c].sort((a, b) => a.bary - b.bary);
         let last = -Infinity;
         for (const n of byCol[c]) {
-          n.y = Math.max(n.bary, last + PITCH);
+          n.y = Math.max(Number.isFinite(n.bary) ? n.bary : TOP, last + PITCH);
           last = n.y;
         }
       }
     };
     placeEntries(() => 0);
     placeRest();
-    placeEntries((n) => (n.out.length ? Math.min(...n.out.map((e) => e.to.y)) : Infinity));
+    placeEntries((n) => {
+      const ys = n.out.map((e) => e.to.y).filter(Number.isFinite);
+      return ys.length ? Math.min(...ys) : Infinity;
+    });
     placeRest();
-    const maxY = Math.max(...[...nodes.values()].map((n) => n.y), TOP);
-    world.height = maxY + H + 32;
+    for (const n of nodes.values()) {
+      const saved = customNodePos.get(customPosKey(n.id));
+      if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) { n.x = saved.x; n.y = saved.y; }
+    }
+    const finiteYs = [...nodes.values()].map((n) => n.y).filter(Number.isFinite);
+    const maxY = finiteYs.length ? Math.max(...finiteYs, TOP) : TOP;
+    world.height = Math.max(320, maxY + H + 32);
     return xs;
   }
 
@@ -1878,7 +1918,25 @@
       g.append(shape("text", { x: 12, y: 65.5, class: "snippet" }, fitText(t.snippet, n.w - 22, 10.2 * 1.02)));
     }
     bindActivate(g, () => select({ type: "node", id: n.id }));
+    g.addEventListener("pointerdown", (ev) => {
+      if (!ev.isPrimary || ev.button !== 0 || spacePan) return;
+      ev.stopPropagation();
+      const pt = clientToSvg(ev.clientX, ev.clientY);
+      nodeDrag = {
+        node: n,
+        el: g,
+        id: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        ox: n.x - pt.x,
+        oy: n.y - pt.y,
+        moved: false,
+      };
+      ignoreClick = false;
+    });
     n.el = g;
+    n.summaryEl = null;
+    n.flagEls = [];
     svg.append(g);
 
     if (n.summary_id && summaries[n.summary_id]) {
@@ -1898,6 +1956,7 @@
       );
       bindActivate(sp, () => select({ type: "summary", id: sum.id }));
       sum.el = sp;
+      n.summaryEl = sp;
       svg.append(sp);
     }
 
@@ -1916,8 +1975,52 @@
       );
       bindActivate(pill, () => select({ type: "finding", id: f.id }));
       f.el = pill;
+      n.flagEls.push({ el: pill, w, idx: i });
       svg.append(pill);
     });
+  }
+
+  function edgeGeometry(e) {
+    const x1 = e.from.x + e.from.w;
+    const y1 = e.from.y + H / 2;
+    const x2 = e.to.x - 4;
+    const inIdx = e.to.into.indexOf(e);
+    const inCount = e.to.into.length;
+    const targetOffset = inCount > 1 ? (inIdx - (inCount - 1) / 2) * 11 : 0;
+    const y2 = e.to.y + H / 2 + targetOffset;
+    const curve = Math.max(48, Math.abs(x2 - x1) * 0.48);
+    const cx1 = x1 + curve;
+    const cx2 = x2 - curve;
+    const d = `M ${x1} ${y1} C ${cx1} ${y1}, ${cx2} ${y2}, ${x2} ${y2}`;
+    const t = inCount > 1 ? (inIdx % 2 === 0 ? 0.43 : 0.57) : 0.5;
+    const pt = cubicPoint(x1, y1, cx1, y1, cx2, y2, x2, y2, t);
+    return { d, pt };
+  }
+
+  function updateEdgeVisual(e) {
+    const { d, pt } = edgeGeometry(e);
+    e.hitEl?.setAttribute("d", d);
+    e.glowEl?.setAttribute("d", d);
+    e.lineEl?.setAttribute("d", d);
+    e.flowEl?.setAttribute("d", d);
+    e.badgePt = pt;
+    if (e.badgeBox && e.badgeText) {
+      const bw = Number(e.badgeBox.getAttribute("width")) || 24;
+      e.badgeBox.setAttribute("x", pt.x - bw / 2);
+      e.badgeBox.setAttribute("y", pt.y - 9);
+      e.badgeText.setAttribute("x", pt.x);
+      e.badgeText.setAttribute("y", pt.y + 3.6);
+    }
+  }
+
+  function updateNodeVisual(n) {
+    n.el?.setAttribute("transform", `translate(${n.x} ${n.y})`);
+    if (n.summaryEl) n.summaryEl.setAttribute("transform", `translate(${n.x + 4} ${n.y - 22})`);
+    for (const item of n.flagEls || []) {
+      item.el.setAttribute("transform", `translate(${n.x + n.w - item.w - 4 - item.idx * (item.w + 6)} ${n.y - 22})`);
+    }
+    const touched = new Set([...n.into, ...n.out]);
+    touched.forEach(updateEdgeVisual);
   }
 
   function edgeLabelFor(e, activeCaseId) {
@@ -1942,29 +2045,25 @@
   }
 
   function drawEdge(e) {
-    const x1 = e.from.x + e.from.w;
-    const y1 = e.from.y + H / 2;
-    const x2 = e.to.x - 4;
-    const inIdx = e.to.into.indexOf(e);
-    const inCount = e.to.into.length;
-    const targetOffset = inCount > 1 ? (inIdx - (inCount - 1) / 2) * 11 : 0;
-    const y2 = e.to.y + H / 2 + targetOffset;
-    const mx = (x1 + x2) / 2;
-    const d = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+    const { d, pt } = edgeGeometry(e);
     const isExt = e.to.kind === "unknown";
     const g = shape("g", { class: "edge" + (isExt ? " is-external" : ""), tabindex: 0, role: "button" });
+    const hitLine = shape("path", { d, class: "hit" });
+    const glowLine = shape("path", { d, class: "glow" });
     const pathLine = shape("path", { d, class: "line", "marker-end": isExt ? "url(#arrow-amber)" : "url(#arrow)" });
+    const flowLine = shape("path", { d, class: "flow" });
     g.append(
       shape("title", {}, relation(e) + "（证据 " + e.keys.join(", ") + "）"),
-      shape("path", { d, class: "hit" }),
-      shape("path", { d, class: "glow" }),
+      hitLine,
+      glowLine,
       pathLine,
-      shape("path", { d, class: "flow" })
+      flowLine
     );
+    e.hitEl = hitLine;
+    e.glowEl = glowLine;
     e.lineEl = pathLine;
+    e.flowEl = flowLine;
     if (e.evidence.size) {
-      const t = inCount > 1 ? (inIdx % 2 === 0 ? 0.43 : 0.57) : 0.5;
-      const pt = cubicPoint(x1, y1, mx, y1, mx, y2, x2, y2, t);
       const label = edgeLabelFor(e, null);
       const bw = Math.max(24, Math.ceil(textWidth(label, 10.5)) + 12);
       const box = shape("rect", { x: pt.x - bw / 2, y: pt.y - 9, width: bw, height: 18, rx: 9, ry: 9, class: "ev-box" });
@@ -2022,6 +2121,7 @@
     edges.forEach(drawEdge);
     nodes.forEach(drawNode);
     $("mode-indicator").textContent = activeSkill().mode_label;
+    syncResetLayoutBtn();
   }
 
   function bindActivate(el, fn) {
@@ -2153,20 +2253,36 @@
     fit();
   }
 
-  function select(sel) {
+  function select(sel, opts = {}) {
     if (sel?.type === "case") {
       const u = caseById.get(sel.id);
-      if (u && u.skill && u.skill !== activeSkillId) { selection = sel; switchSkill(u.skill, true); return; }
+      if (u && u.skill && u.skill !== activeSkillId) {
+        selection = sel;
+        switchSkill(u.skill, true);
+        if (opts.focus) focusSelection();
+        return;
+      }
     } else if (sel?.type === "finding") {
       const f = computeFindings().find((x) => x.id === sel.id);
-      if (f && f.skill && f.skill !== activeSkillId) { selection = sel; switchSkill(f.skill, true); return; }
+      if (f && f.skill && f.skill !== activeSkillId) {
+        selection = sel;
+        switchSkill(f.skill, true);
+        if (opts.focus) focusSelection();
+        return;
+      }
     } else if (sel?.type === "summary") {
       const s = summaries[sel.id];
-      if (s && s.skill && s.skill !== activeSkillId) { selection = sel; switchSkill(s.skill, true); return; }
+      if (s && s.skill && s.skill !== activeSkillId) {
+        selection = sel;
+        switchSkill(s.skill, true);
+        if (opts.focus) focusSelection();
+        return;
+      }
     }
     selection = sel;
     highlight();
     describe();
+    if (opts.focus && sel) focusSelection();
     inspector.scrollTop = 0;
   }
 
@@ -2233,7 +2349,7 @@
   function chip(label, sel, cls = "") {
     const b = html("button", label, "chip " + cls);
     b.type = "button";
-    b.addEventListener("click", () => select(sel));
+    b.addEventListener("click", () => select(sel, { focus: true }));
     return b;
   }
   function chips(list) {
@@ -2706,7 +2822,10 @@
     b.type = "button";
     b.dataset.select = sel.type + ":" + sel.id;
     build(b);
-    b.addEventListener("click", () => select(selection?.type === sel.type && selection.id === sel.id ? null : sel));
+    b.addEventListener("click", () => {
+      const next = selection?.type === sel.type && selection.id === sel.id ? null : sel;
+      select(next, { focus: !!next });
+    });
     li.append(b);
     return li;
   }
@@ -2790,11 +2909,13 @@
       b.type = "button";
       b.role = "tab";
       b.dataset.skillId = s.id;
+      b.title = s.spec + " · " + s.title;
       const shortName = s.title.split(/[/(]/)[0].trim();
-      b.append(html("span", "", "skill-dot"), html("span", s.id, "mono"), html("span", shortName), html("span", s.unit_mode, "mode-pill"));
+      b.append(html("span", "", "skill-dot"), html("span", shortName), html("span", s.unit_mode, "mode-pill"));
       b.addEventListener("click", () => switchSkill(s.id));
       return b;
     }));
+    wrap.querySelector(".skill-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
   function buildGraphSummary() {
@@ -2827,7 +2948,7 @@
     const sumStat = html("button", undefined, "stat accent-tone");
     sumStat.type = "button";
     sumStat.append(html("b", String(sList.length)), html("span", "摘要"));
-    sumStat.addEventListener("click", () => { if (sList[0]) select({ type: "summary", id: sList[0].id }); });
+    sumStat.addEventListener("click", () => { if (sList[0]) select({ type: "summary", id: sList[0].id }, { focus: true }); });
 
     const mk = (label, count, tone, fVal) => {
       const btn = html("button", undefined, "stat " + tone);
@@ -2835,7 +2956,7 @@
       btn.dataset.statFilter = fVal;
       btn.append(html("b", String(count)), html("span", label));
       btn.addEventListener("click", () => {
-        if (fVal === "finding" && fList[0]) select({ type: "finding", id: fList[0].id });
+        if (fVal === "finding" && fList[0]) select({ type: "finding", id: fList[0].id }, { focus: true });
         else if (count > 0) setFilter(filter === fVal ? "all" : fVal);
       });
       return btn;
@@ -2971,7 +3092,7 @@
         const openBtn = html("button", "在路径图中查看 →", "text-button");
         openBtn.type = "button";
         openBtn.style.marginLeft = "auto";
-        openBtn.addEventListener("click", () => { switchView("graph"); select({ type: "finding", id: f.id }); });
+        openBtn.addEventListener("click", () => { switchView("graph"); select({ type: "finding", id: f.id }, { focus: true }); });
         top.append(html("span", "⚑ " + f.id, "tag confirmed mono"), html("span", f.skill, "tag summary-tag"), html("h4", f.title), openBtn);
         fc.append(
           top,
@@ -3055,18 +3176,25 @@
   });
   applyTheme();
 
+  const MIN_ZOOM = 0.15;
+  const MAX_ZOOM = 4;
   let camera = { x: 0, y: 0, zoom: 1 };
   function applyCamera() {
     const rect = svg.getBoundingClientRect();
-    const aspect = rect.width > 0 && rect.height > 0 ? rect.width / rect.height : world.width / world.height;
-    const baseW = world.width;
+    const safeWorldW = Number.isFinite(world.width) && world.width > 0 ? world.width : 1000;
+    const safeWorldH = Number.isFinite(world.height) && world.height > 0 ? world.height : 600;
+    const aspect = rect.width > 0 && rect.height > 0 ? rect.width / rect.height : safeWorldW / safeWorldH;
+    const baseW = safeWorldW;
     const baseH = baseW / aspect;
+    if (!Number.isFinite(camera.zoom) || camera.zoom <= 0) camera.zoom = 1;
+    if (!Number.isFinite(camera.x)) camera.x = safeWorldW / 2;
+    if (!Number.isFinite(camera.y)) camera.y = baseH / 2;
     const w = baseW / camera.zoom;
     const h = baseH / camera.zoom;
     svg.setAttribute("viewBox", [camera.x - w / 2, camera.y - h / 2, w, h].join(" "));
     $("zoom-label").textContent = Math.round(camera.zoom * 100) + "%";
-    $("zoom-in").disabled = camera.zoom >= 4;
-    $("zoom-out").disabled = camera.zoom <= 0.5;
+    $("zoom-in").disabled = camera.zoom >= MAX_ZOOM;
+    $("zoom-out").disabled = camera.zoom <= MIN_ZOOM;
   }
   function fit() {
     const rect = svg.getBoundingClientRect();
@@ -3075,16 +3203,53 @@
     if (rect.width > 0 && rect.height > 0) {
       const aspect = rect.width / rect.height;
       const baseH = world.width / aspect;
-      const maxZoomH = (baseH * 0.94) / world.height;
+      const maxZoomH = (baseH * 0.94) / Math.max(1, world.height);
       bestZoom = Math.max(0.75, Math.min(1.04, maxZoomH));
       const viewH = baseH / bestZoom;
-      if (viewH > world.height) cy = world.height / 2 + (viewH - world.height) * 0.34;
+      if (world.height > viewH) {
+        // 长图默认对齐顶部，让 4 列泳道表头与优先节点立即可见
+        cy = viewH / 2 - 12;
+      } else {
+        cy = world.height / 2 + (viewH - world.height) * 0.34;
+      }
     }
     camera = { x: world.width / 2, y: cy, zoom: bestZoom };
     applyCamera();
   }
+  function focusSelection() {
+    if (!selection || !nodes.size) return;
+    const matched = [];
+    const focusCases = casesFor(selection);
+    const focusSet = focusCases ? new Set(focusCases) : null;
+    for (const n of nodes.values()) {
+      const direct = (selection.type === "node" && selection.id === n.id)
+        || (selection.type === "summary" && n.summary_id === selection.id);
+      if (direct || (focusSet && [...n.cases].some((c) => focusSet.has(c)))) matched.push(n);
+    }
+    if (!matched.length && selection.type === "edge") {
+      const e = edges.get(selection.id);
+      if (e) matched.push(e.from, e.to);
+    }
+    if (!matched.length) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const padX = 72;
+    const padY = 64;
+    const minX = Math.min(...matched.map((n) => n.x)) - padX;
+    const maxX = Math.max(...matched.map((n) => n.x + n.w)) + padX;
+    const minY = Math.min(...matched.map((n) => n.y)) - padY;
+    const maxY = Math.max(...matched.map((n) => n.y + H)) + padY;
+    const boxW = Math.max(240, maxX - minX);
+    const boxH = Math.max(160, maxY - minY);
+    const aspect = rect.width / rect.height;
+    const baseW = world.width || 1000;
+    const baseH = baseW / aspect;
+    const targetZoom = Math.max(0.35, Math.min(1.35, Math.min(baseW / boxW, baseH / boxH)));
+    camera = { x: (minX + maxX) / 2, y: (minY + maxY) / 2, zoom: targetZoom };
+    applyCamera();
+  }
   function zoom(factor, point = camera) {
-    const value = Math.max(0.5, Math.min(4, camera.zoom * factor));
+    const value = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, camera.zoom * factor));
     const ratio = camera.zoom / value;
     camera = { x: point.x + (camera.x - point.x) * ratio, y: point.y + (camera.y - point.y) * ratio, zoom: value };
     applyCamera();
@@ -3092,39 +3257,122 @@
 
   window.addEventListener("resize", () => { if (activeView === "graph") applyCamera(); });
 
-  let drag = null;
-  let ignoreClick = false;
-  svg.addEventListener("pointerdown", (ev) => {
-    if (!ev.isPrimary || ev.button !== 0) return;
+  const startCanvasPan = (ev) => {
+    if (!ev.isPrimary) return;
+    const allowBtn = ev.button === 0 || ev.button === 1;
+    if (!allowBtn) return;
+    if (ev.button === 1) ev.preventDefault();
     drag = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, cx: camera.x, cy: camera.y, moved: false };
     ignoreClick = false;
+  };
+  svg.addEventListener("pointerdown", startCanvasPan);
+  canvasWrap.addEventListener("pointerdown", (ev) => {
+    if (ev.target === canvasWrap) startCanvasPan(ev);
   });
-  svg.addEventListener("pointermove", (ev) => {
+
+  window.addEventListener("pointermove", (ev) => {
+    if (nodeDrag && ev.pointerId === nodeDrag.id) {
+      const dx = ev.clientX - nodeDrag.startX;
+      const dy = ev.clientY - nodeDrag.startY;
+      if (!nodeDrag.moved && Math.hypot(dx, dy) < 4) return;
+      if (!nodeDrag.moved) {
+        nodeDrag.moved = true;
+        nodeDrag.el.classList.add("is-dragging");
+        try { nodeDrag.el.setPointerCapture(ev.pointerId); } catch (_) {}
+        // 将拖拽中的节点及其挂件置顶，避免滑入其他卡片下方
+        svg.append(nodeDrag.el);
+        if (nodeDrag.node.summaryEl) svg.append(nodeDrag.node.summaryEl);
+        for (const item of nodeDrag.node.flagEls || []) svg.append(item.el);
+      }
+      const pt = clientToSvg(ev.clientX, ev.clientY);
+      nodeDrag.node.x = pt.x + nodeDrag.ox;
+      nodeDrag.node.y = pt.y + nodeDrag.oy;
+      customNodePos.set(customPosKey(nodeDrag.node.id), { x: nodeDrag.node.x, y: nodeDrag.node.y });
+      updateNodeVisual(nodeDrag.node);
+      return;
+    }
     if (!drag || ev.pointerId !== drag.id) return;
     const dx = ev.clientX - drag.x;
     const dy = ev.clientY - drag.y;
-    if (!drag.moved && Math.hypot(dx, dy) < 5) return;
-    if (!drag.moved) svg.setPointerCapture(ev.pointerId);
-    drag.moved = true;
-    const scale = svg.getScreenCTM().a;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+    if (!drag.moved) {
+      drag.moved = true;
+      svg.classList.add("is-panning");
+      canvasWrap.classList.add("is-panning");
+      try { svg.setPointerCapture(ev.pointerId); } catch (_) {}
+    }
+    const scale = svgScale();
     camera.x = drag.cx - dx / scale;
     camera.y = drag.cy - dy / scale;
     applyCamera();
   });
-  const endDrag = (ev) => { if (!drag || ev.pointerId !== drag.id) return; ignoreClick = drag.moved; drag = null; };
-  svg.addEventListener("pointerup", endDrag);
-  svg.addEventListener("pointercancel", endDrag);
+
+  const endAllDrags = (ev) => {
+    if (nodeDrag && ev.pointerId === nodeDrag.id) {
+      const wasMoved = nodeDrag.moved;
+      nodeDrag.el.classList.remove("is-dragging");
+      nodeDrag = null;
+      if (wasMoved) {
+        ignoreClick = true;
+        setTimeout(() => { ignoreClick = false; }, 0);
+        syncResetLayoutBtn();
+      }
+      return;
+    }
+    if (!drag || ev.pointerId !== drag.id) return;
+    const wasMoved = drag.moved;
+    svg.classList.remove("is-panning");
+    canvasWrap.classList.remove("is-panning");
+    drag = null;
+    if (wasMoved) {
+      ignoreClick = true;
+      setTimeout(() => { ignoreClick = false; }, 0);
+    }
+  };
+  window.addEventListener("pointerup", endAllDrags);
+  window.addEventListener("pointercancel", endAllDrags);
+
   svg.addEventListener("click", () => { if (!ignoreClick && selection) select(null); });
-  svg.addEventListener("wheel", (ev) => {
-    if (!ev.ctrlKey && !ev.metaKey) return;
+  svg.addEventListener("dblclick", (ev) => {
+    if (ev.target === svg || ev.target.classList?.contains("swimlane-dock")) fit();
+  });
+  canvasWrap.addEventListener("wheel", (ev) => {
     ev.preventDefault();
-    const p = new DOMPoint(ev.clientX, ev.clientY).matrixTransform(svg.getScreenCTM().inverse());
-    zoom(Math.exp(-ev.deltaY * 0.006), p);
+    if (ev.ctrlKey || ev.metaKey) {
+      zoom(Math.exp(-ev.deltaY * 0.006), clientToSvg(ev.clientX, ev.clientY));
+      return;
+    }
+    const scale = svgScale();
+    const dx = ev.shiftKey && !ev.deltaX ? ev.deltaY : ev.deltaX;
+    const dy = ev.shiftKey && !ev.deltaX ? 0 : ev.deltaY;
+    camera.x += dx / scale;
+    camera.y += dy / scale;
+    applyCamera();
   }, { passive: false });
+
+  const isTypingTarget = (el) => !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && activeView === "graph" && selection) select(null);
+    if (ev.code === "Space" && activeView === "graph" && !isTypingTarget(ev.target)) {
+      if (!spacePan) {
+        spacePan = true;
+        canvasWrap.classList.add("space-pan");
+      }
+      if (ev.target === canvasWrap || ev.target === document.body) ev.preventDefault();
+    }
   });
-  $("canvas-wrap").addEventListener("keydown", (ev) => {
+  document.addEventListener("keyup", (ev) => {
+    if (ev.code === "Space" && spacePan) {
+      spacePan = false;
+      canvasWrap.classList.remove("space-pan");
+    }
+  });
+  window.addEventListener("blur", () => {
+    spacePan = false;
+    canvasWrap.classList.remove("space-pan", "is-panning");
+    svg.classList.remove("is-panning");
+  });
+  canvasWrap.addEventListener("keydown", (ev) => {
     const step = 36 / camera.zoom;
     if (ev.key === "+" || ev.key === "=") zoom(1.25);
     else if (ev.key === "-") zoom(0.8);
@@ -3141,6 +3389,16 @@
   $("zoom-in").addEventListener("click", () => zoom(1.25));
   $("zoom-out").addEventListener("click", () => zoom(0.8));
   $("fit").addEventListener("click", fit);
+  $("reset-layout")?.addEventListener("click", () => {
+    const prefix = activeSkillId + "|";
+    for (const key of [...customNodePos.keys()]) {
+      if (key.startsWith(prefix)) customNodePos.delete(key);
+    }
+    renderGraphCanvas();
+    highlight();
+    fit();
+    showToast("已恢复当前技能 4 列默认布局");
+  });
   $("clear").addEventListener("click", () => { filter = "all"; buildLists(); select(null); });
   $("view-skill").addEventListener("click", () => select({ type: "skill", id: activeSkillId }));
   document.querySelectorAll(".list-pane .group-head").forEach((headEl) => {
@@ -3174,7 +3432,7 @@
   const initial = params.get("select");
   if (initial && initial.includes(":")) {
     const cut = initial.indexOf(":");
-    select({ type: initial.slice(0, cut), id: initial.slice(cut + 1) });
+    select({ type: initial.slice(0, cut), id: initial.slice(cut + 1) }, { focus: true });
   } else {
     select(null);
   }

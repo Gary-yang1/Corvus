@@ -121,10 +121,12 @@
             <output id="zoom-label" class="mono zoom-label" aria-label="缩放比例">100%</output>
             <button type="button" id="zoom-in" class="text-button square" aria-label="放大">+</button>
             <button type="button" id="fit" class="text-button">适应画布</button>
+            <button type="button" id="reset-layout" class="text-button" title="恢复 4 列默认布局" disabled>重置布局</button>
           </div>
         </div>
-        <div id="canvas-wrap" class="canvas" tabindex="0" aria-label="代码路径画布，方向键平移，加减号缩放，Esc 取消选择">
+        <div id="canvas-wrap" class="canvas" tabindex="0" aria-label="代码路径画布，拖拽空白平移，拖拽节点调整布局，滚轮平移，Ctrl加滚轮或双指缩放，方向键平移，Esc 取消选择">
           <svg id="network" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="代码审计调用与污点路径"></svg>
+          <div class="canvas-hud" aria-hidden="true">拖拽空白平移 · 拖拽节点调整 · 滚轮平移 · Ctrl/双指缩放 · 双击适应</div>
         </div>
         <footer class="legend" aria-label="图例">
           <span class="legend-group"><b>起点裁决</b>
