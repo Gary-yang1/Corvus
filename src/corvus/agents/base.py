@@ -33,6 +33,20 @@ def compact_single_line(text: str, max_len: int = 120) -> str:
     return cleaned
 
 
+def _short_path(value: Any) -> str:
+    raw = str(value)
+    return Path(raw).name if len(raw) > 40 else raw
+
+
+def _brief_value(value: Any) -> str:
+    """Scalar as text; a list shows its first two items followed by `(+n)`."""
+    if not isinstance(value, (list, tuple)):
+        return str(value)
+    items = [str(item) for item in value]
+    head = ", ".join(items[:2])
+    return f"{head} (+{len(items) - 2})" if len(items) > 2 else head
+
+
 def format_tool_call_brief(op: str, args: dict[str, Any] | str | None = None) -> str:
     """Format an MCP tool invocation into a compact single-line preview."""
     name = op.removeprefix("mcp__corvus__").removeprefix("corvus__").strip()
@@ -50,8 +64,7 @@ def format_tool_call_brief(op: str, args: dict[str, Any] | str | None = None) ->
         return name
 
     if "path" in parsed:
-        raw_path = str(parsed["path"])
-        short_path = Path(raw_path).name if len(raw_path) > 40 else raw_path
+        short_path = _short_path(parsed["path"])
         start = parsed.get("start_line")
         end = parsed.get("end_line")
         if start is not None and end is not None:
@@ -59,13 +72,18 @@ def format_tool_call_brief(op: str, args: dict[str, Any] | str | None = None) ->
         if start is not None:
             return f"{name}({short_path}:{start}+)"
         return f"{name}({short_path})"
-    for key in ("pattern", "symbol", "fqcn", "query", "key", "kind", "category", "dir", "prefix"):
+    # YASA keys come first: what is queried (symbol / class / API) says more than its qualifiers (direction, depth, line)
+    for key in ("target", "function_name", "class_name", "api_name", "keyword", "call_name", "file_path", "symbol_name",
+                "pattern", "symbol", "fqcn", "query", "key", "kind", "category", "dir", "prefix"):
         val = parsed.get(key)
-        if val not in (None, ""):
-            return f"{name}({compact_single_line(str(val), 48)})"
+        if val in (None, "", []):
+            continue
+        if key == "file_path":
+            val = [_short_path(v) for v in val] if isinstance(val, list) else _short_path(val)
+        return f"{name}({compact_single_line(_brief_value(val), 48)})"
     first_val = next((v for v in parsed.values() if v not in (None, "", [], {})), None)
     if first_val is not None:
-        return f"{name}({compact_single_line(str(first_val), 48)})"
+        return f"{name}({compact_single_line(_brief_value(first_val), 48)})"
     return name
 
 

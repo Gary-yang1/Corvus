@@ -45,8 +45,15 @@ def path_matches(rel_path: str, patterns: list[str]) -> bool:
     return any(_glob_regex(p).match(rel_path) for p in patterns)
 
 
+_EXCLUDED_HIDDEN_DIRS = frozenset({".git", ".yasamcp", ".yasa"})
+
+
+def _is_excluded_hidden_path(rel: str) -> bool:
+    return any(part in _EXCLUDED_HIDDEN_DIRS for part in PurePosixPath(rel).parts)
+
+
 def _selected(rel: str, include: list[str] | None, exclude: list[str] | None) -> bool:
-    if rel.startswith(".git/") or rel == ".git":
+    if _is_excluded_hidden_path(rel):
         return False
     if include and not path_matches(rel, include):
         return False
@@ -79,7 +86,7 @@ def _git_archive_files(repo: Path, commit: str) -> list[tuple[str, bytes]]:
 def _copy_files(repo: Path) -> list[tuple[str, bytes]]:
     files = []
     for root, dirs, names in os.walk(repo):      # followlinks=False: symlinked dirs are not entered
-        dirs[:] = [d for d in dirs if d != ".git"]
+        dirs[:] = [d for d in dirs if d not in _EXCLUDED_HIDDEN_DIRS]
         for name in names:
             path = Path(root) / name
             if path.is_symlink() or not path.is_file():

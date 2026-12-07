@@ -88,6 +88,7 @@ class JdkConfig(_Section):
 
 
 MAVEN_MODES = ("disabled", "local_only", "download")
+YASA_MODES = ("auto", "on", "off")
 
 
 class MavenConfig(_Section):
@@ -100,6 +101,17 @@ class MavenConfig(_Section):
     profiles: dict[str, Any] = Field(default_factory=dict)
     mode: str = "download"          # disabled | local_only | download
     max_auto_jars: int = 5
+
+
+class YasaConfig(_Section):
+    mode: str = "auto"              # auto | on | off
+    bin: str | None = None          # explicit yasamcp executable path
+    home: str | None = None         # install root (default <project_root>/.yasamcp)
+    tools_dir: str | None = None    # native engines dir (default <home>/tools)
+    auto_install: bool = False      # enabled on `init --yasa` / explicit opt-in
+    include_decompiled: bool = True # stage in_scope decompiled/*.java into YASA workspace
+    init_timeout_s: int = 600       # yasamcp init timeout (seconds)
+    call_timeout_s: int = 30        # single MCP tool call timeout (seconds)
 
 
 class AgentConfig(_Section):
@@ -117,6 +129,7 @@ class CorvusConfig(_Section):
     base_run: str | None = None
     jdk: JdkConfig = Field(default_factory=JdkConfig)
     maven: MavenConfig = Field(default_factory=MavenConfig)
+    yasa: YasaConfig = Field(default_factory=YasaConfig)
     artifacts: list[ArtifactConfig] = Field(default_factory=list)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     targets: TargetsConfig = Field(default_factory=TargetsConfig)
@@ -602,6 +615,274 @@ def discover_local_mavens() -> dict[str, Path]:
     return found
 
 
+@dataclass(frozen=True)
+class ResolvedYasa:
+    mode: str
+    bin: str
+    home: Path
+    tools_dir: Path
+    auto_install: bool
+    include_decompiled: bool
+    init_timeout_s: int
+    call_timeout_s: int
+    source: str
+
+
+_YASA_VERSION_RE = re.compile(r"\bv?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z._-]+)?)\b")
+
+
+def project_root_dir() -> Path | None:
+    """Return Corvus source project root when running from a checkout containing `pyproject.toml`."""
+    candidate = Path(__file__).resolve().parents[2]
+    try:
+        if (candidate / "pyproject.toml").is_file():
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
+def _dir_writable(path: Path) -> bool:
+    probe = path if path.exists() else path.parent
+    try:
+        return os.access(probe, os.W_OK)
+    except OSError:
+        return False
+
+
+def _yasa_cli_bin(home: Path) -> Path:
+    suffix = ".exe" if os.name == "nt" else ""
+    return home / "yasamcp-cli" / f"yasamcp{suffix}"
+
+
+def default_yasa_home(home: str | Path | None = None) -> Path:
+    """Resolve default YASA installation directory (prefers `<project_root>/.yasamcp`)."""
+    if home is not None and str(home).strip():
+        return Path(home).expanduser()
+    if env_home := os.environ.get("CORVUS_YASA_HOME"):
+        return Path(env_home).expanduser()
+    if env_home := os.environ.get("YASA_MCP_HOME"):
+        return Path(env_home).expanduser()
+    if (root := project_root_dir()) is not None and _dir_writable(root):
+        return root / ".yasamcp"
+    cwd = Path.cwd()
+    if _dir_writable(cwd):
+        return cwd / ".yasamcp"
+    return Path.home() / ".yasamcp"
+
+
+def detect_yasa_version(yasa_bin: str, *, env: dict[str, str] | None = None) -> str | None:
+    """Run `<yasamcp> --version` and return the parsed version string (or None when unavailable)."""
+    executable = yasa_bin if Path(yasa_bin).is_file() else shutil.which(yasa_bin)
+    if not executable:
+        return None
+    try:
+        proc = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=5, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if match := _YASA_VERSION_RE.search(output):
+        return match.group(1)
+    first = next((line.strip() for line in output.splitlines() if line.strip()), "")
+    return first or None
+
+
+def resolve_yasa(
+    config: CorvusConfig | None = None,
+    *,
+    override_mode: str | None = None,
+    override_bin: str | Path | None = None,
+    override_home: str | Path | None = None,
+) -> ResolvedYasa:
+    """Resolve YASA-MCP mode, binary, installation home (`.yasamcp/`), tools dir, and timeouts.
+
+    Binary auto-discovery precedence:
+      1. `override_bin` / `config.yasa.bin` / `tools.yasa.bin` / `env:CORVUS_YASA_BIN`
+      2. `<resolved_home>/yasamcp-cli/yasamcp` (default `<project_root>/.yasamcp/yasamcp-cli/yasamcp`)
+      3. `<cwd>/.yasamcp/yasamcp-cli/yasamcp`
+      4. `~/.yasamcp/yasamcp-cli/yasamcp`
+      5. `shutil.which("yasamcp")`
+    """
+    ycfg = config.yasa if config is not None else YasaConfig()
+    raw_legacy = config.tools.get("yasa") if config is not None else None
+    legacy: dict[str, Any] = raw_legacy if isinstance(raw_legacy, dict) else {}
+
+    def _pick_field(name: str, default: Any) -> Any:
+        if name in ycfg.model_fields_set:
+            return getattr(ycfg, name)
+        if name in legacy and legacy[name] is not None:
+            return legacy[name]
+        return default
+
+    raw_mode = override_mode if override_mode is not None else _pick_field("mode", ycfg.mode)
+    mode = str(raw_mode or "auto").strip().lower()
+    if mode not in YASA_MODES:
+        raise ValueError(f"invalid yasa.mode {raw_mode!r} (expected one of {', '.join(YASA_MODES)})")
+
+    explicit_home = False
+    if override_home is not None and str(override_home).strip():
+        home = Path(override_home).expanduser()
+        home_source = "cli"
+        explicit_home = True
+    elif ycfg.home:
+        home = Path(ycfg.home).expanduser()
+        home_source = "config"
+        explicit_home = True
+    elif legacy.get("home"):
+        home = Path(str(legacy["home"])).expanduser()
+        home_source = "config"
+        explicit_home = True
+    elif env_home := os.environ.get("CORVUS_YASA_HOME"):
+        home = Path(env_home).expanduser()
+        home_source = "env"
+        explicit_home = True
+    elif env_home := os.environ.get("YASA_MCP_HOME"):
+        home = Path(env_home).expanduser()
+        home_source = "env"
+        explicit_home = True
+    else:
+        home = default_yasa_home()
+        proj = project_root_dir()
+        if proj is not None and home == proj / ".yasamcp":
+            home_source = "project_hidden"
+        elif home == Path.cwd() / ".yasamcp":
+            home_source = "cwd_hidden"
+        else:
+            home_source = "home_hidden"
+
+    yasa_bin = "yasamcp"
+    source = "PATH"
+
+    if override_bin is not None and str(override_bin).strip():
+        yasa_bin = str(Path(override_bin).expanduser())
+        source = "cli"
+    elif ycfg.bin:
+        yasa_bin = str(Path(ycfg.bin).expanduser())
+        source = "config"
+    elif legacy.get("bin"):
+        yasa_bin = str(Path(str(legacy["bin"])).expanduser())
+        source = "config"
+    elif env_bin := os.environ.get("CORVUS_YASA_BIN"):
+        yasa_bin = str(Path(env_bin).expanduser())
+        source = "env"
+    else:
+        cwd_home = Path.cwd() / ".yasamcp"
+        user_home = Path.home() / ".yasamcp"
+        probes: list[tuple[Path, str, bool]] = [
+            (home, home_source, False),
+            (cwd_home, "cwd_hidden", True),
+            (user_home, "home_hidden", True),
+        ]
+        found_local = False
+        seen_homes: set[Path] = set()
+        for cand_home, cand_source, update_home in probes:
+            try:
+                resolved_cand_home = cand_home.resolve()
+            except OSError:
+                resolved_cand_home = cand_home
+            if resolved_cand_home in seen_homes:
+                continue
+            seen_homes.add(resolved_cand_home)
+            cand_bin = _yasa_cli_bin(cand_home)
+            try:
+                if cand_bin.is_file():
+                    yasa_bin = str(cand_bin)
+                    source = cand_source
+                    if update_home and not explicit_home:
+                        home = cand_home
+                    found_local = True
+                    break
+            except OSError:
+                continue
+        if not found_local:
+            if on_path := shutil.which("yasamcp"):
+                yasa_bin = str(on_path)
+            source = "PATH"
+
+    if ycfg.tools_dir:
+        tools_dir = Path(ycfg.tools_dir).expanduser()
+    elif legacy.get("tools_dir"):
+        tools_dir = Path(str(legacy["tools_dir"])).expanduser()
+    elif env_tools := os.environ.get("YASA_MCP_BIN_DIR"):
+        tools_dir = Path(env_tools).expanduser()
+    else:
+        tools_dir = home / "tools"
+
+    auto_install = bool(_pick_field("auto_install", ycfg.auto_install))
+    include_decompiled = bool(_pick_field("include_decompiled", ycfg.include_decompiled))
+    init_timeout_s = max(1, int(_pick_field("init_timeout_s", ycfg.init_timeout_s)))
+    call_timeout_s = max(1, int(_pick_field("call_timeout_s", ycfg.call_timeout_s)))
+
+    return ResolvedYasa(
+        mode=mode,
+        bin=yasa_bin,
+        home=home,
+        tools_dir=tools_dir,
+        auto_install=auto_install,
+        include_decompiled=include_decompiled,
+        init_timeout_s=init_timeout_s,
+        call_timeout_s=call_timeout_s,
+        source=source,
+    )
+
+
+def apply_yasa_choice(
+    cfg: CorvusConfig,
+    *,
+    mode: str | None = None,
+    bin_path: str | Path | None = None,
+    home: str | Path | None = None,
+    auto_install: bool | None = None,
+) -> CorvusConfig:
+    """Apply explicit YASA choices onto `cfg.yasa`."""
+    if mode is not None:
+        norm = mode.strip().lower()
+        if norm not in YASA_MODES:
+            raise ValueError(f"invalid yasa.mode {mode!r} (expected one of {', '.join(YASA_MODES)})")
+        cfg.yasa.mode = norm
+    if bin_path is not None:
+        text = str(bin_path).strip()
+        if not text:
+            raise ValueError("yasa bin_path must not be empty")
+        cfg.yasa.bin = str(Path(text).expanduser())
+    if home is not None:
+        text = str(home).strip()
+        if not text:
+            raise ValueError("yasa home must not be empty")
+        cfg.yasa.home = str(Path(text).expanduser())
+    if auto_install is not None:
+        cfg.yasa.auto_install = bool(auto_install)
+    return cfg
+
+
+def discover_local_yasa() -> dict[str, Path]:
+    """Scan project `.yasamcp/`, cwd `.yasamcp/`, `~/.yasamcp/`, and `PATH` for `yasamcp`."""
+    found: dict[str, Path] = {}
+    seen: set[Path] = set()
+
+    def _add(label: str, path: Path) -> None:
+        try:
+            if not path.is_file():
+                return
+            resolved = path.resolve()
+            if resolved in seen:
+                return
+            seen.add(resolved)
+            found[label] = resolved
+        except OSError:
+            return
+
+    if (proj := project_root_dir()) is not None:
+        _add("project_hidden", _yasa_cli_bin(proj / ".yasamcp"))
+    _add("cwd_hidden", _yasa_cli_bin(Path.cwd() / ".yasamcp"))
+    _add("home_hidden", _yasa_cli_bin(Path.home() / ".yasamcp"))
+    if on_path := shutil.which("yasamcp"):
+        _add("PATH", Path(on_path))
+    return found
+
+
 def default_config(
     repo: str = ".",
     commit: str = "",
@@ -609,6 +890,8 @@ def default_config(
     base_run: str | None = None,
     jdk: str | None = None,
     maven: str | None = None,
+    yasa_mode: str | None = None,
+    yasa_home: str | None = None,
 ) -> CorvusConfig:
     cfg = CorvusConfig(
         source=SourceConfig(repo=repo, commit=commit),
@@ -619,4 +902,6 @@ def default_config(
         apply_jdk_choice(cfg, jdk)
     if maven:
         apply_maven_choice(cfg, maven)
+    if yasa_mode is not None or yasa_home is not None:
+        apply_yasa_choice(cfg, mode=yasa_mode, home=yasa_home)
     return cfg

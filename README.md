@@ -46,6 +46,7 @@ Sample verified finding produced during the run (`F-001`):
 - **Skill-as-Markdown (`skills/*/SKILL.md` + `references/`)**: Define new vulnerability classes with YAML frontmatter contracts (`unit_mode: entry | sink | config`, `prefilter`, `required_steps`, `confirm_when`/`dismiss_when`, `graph_columns`) and role-scoped Markdown guides. Ships with **15 built-in skills** covering RCE, SQLi, deserialization, SSRF, XXE, file traversal/upload/ZipSlip, expression/SSTI, JNDI/JDBC URL injection, auth bypass/BFLA, tenant IDOR, XSS/open redirect/CRLF, weak crypto/hardcoded secrets, LDAP/XPath/NoSQL/Lua injection, framework config exposure, and dependency CVE reachability.
 - **Multi-Agent Blackboard Coordination**: Isolated roles (`Recon`, `Ranker`, `Summarize`, `Analyze`, `Followup`, blind `Challenge`) collaborate exclusively through the append-only SQLite WAL blackboard (`run.db`) and lease-bound tokens.
 - **Controlled MCP Tool Broker (`corvus-mcp`)**: Disables built-in shell/file tools on CLI agents so every code read and index query goes through `corvus-mcp` with audit logs and SHA-256 digests. Automatically hides `decompile.*` tools on source-only runs with no registered binary artifacts.
+- **YASA-MCP Semantic Call Graph & Code Intelligence ([YASA-Engine](https://github.com/antgroup/YASA-Engine))**: Zero-compilation UAST + CodeGraph integration managed via `corvus tools yasa install` into project-local `.yasamcp/`. Stages an isolated hard-linked `<run_dir>/.yasa/` workspace over `src/` + `decompiled/`, proxies 9 read-only `yasa.*` tools through `corvus-mcp` (pinned `project_path`, path sanitization, audit log & per-generation cache, strictly observing ADR-002), auto-refreshes after `corvus recon` dependency materialization, and performs additive-only unresolved-edge enrichment during indexing.
 - **Program-Verified Evidence & Completeness**: Verifies verbatim snapshot quotes via SHA-256, checks `tool_call_id` and method-summary references before persistence, derives unit status (`verified_safe` / `has_hypothesis` / `partial`) programmatically, and blocks confirmation whenever any required step carries an unresolved `Gap`.
 - **Built-in Multi-Dimensional Indexer, 3-Stage Discovery, Direct JAR/WAR Auditing & Multi-JDK Support**: Pure-Python `tree-sitter-java` + `lxml` indexing (Java AST, call graph, Web/Servlet/Filter/WebSocket/Netty/GraphQL/Struts2/MQ/RPC entries, RCE/deserialization sinks, weak-match & keyword fallbacks, MyBatis XML `${}`/`#{}`, `pom.xml`/`application.yml`/`web.xml`), 3-stage `corvus recon` closed-loop discovery (agent-emitted project rules → deterministic guardrail validation & full re-indexing → coverage anomaly audit), direct auditing of standalone `.jar` and `.war` archives (plain JAR, Spring Boot fat JAR, Java EE WAR via Vineflower / CFR / `javap`), and per-project / per-tool JDK profile switching.
 - **4-View Dual-Graph Workbench (`corvus serve` & `corvus graph`)**:
@@ -248,6 +249,43 @@ tools:
 
 ---
 
+## YASA-MCP Integration (`antgroup/YASA-Engine`)
+
+Corvus integrates Ant Group's [YASA-Engine (`yasamcp`)](https://github.com/antgroup/YASA-Engine) as a zero-compilation semantic symbol and call-graph engine managed directly through `corvus` commands:
+
+```bash
+# Install yasamcp + native engines (yasa, codegraph, ripgrep, scc) into project-local .yasamcp/
+corvus tools yasa install
+
+# Inspect installation health, native engines, and workspace cache status
+corvus tools doctor
+corvus tools yasa status -w .corvus-audit
+
+# Initialize a run with YASA enabled (or pass --yasa-install to install on demand)
+corvus init /path/to/java-repo --yasa -w .corvus-audit
+
+# Retrofit an existing workspace (indexes both src/ and materialized decompiled/ files)
+corvus tools yasa prepare -w .corvus-audit
+
+# Query YASA directly through the audited ToolBroker
+corvus tool yasa.search_symbol keyword=OrderController -w .corvus-audit
+corvus tool yasa.call_graph target=OrderController.query depth=3 -w .corvus-audit
+```
+
+Key guarantees:
+- **Project-local hidden storage**: Binaries install under `<project_root>/.yasamcp/` (git-ignored and excluded from source snapshots); per-run indexes and isolated `$HOME` live under `<run_dir>/.yasa/`, never modifying read-only `<run_dir>/src/`.
+- **Single security perimeter (`corvus-mcp`)**: All 9 read-only tools (`yasa.search_symbol`, `yasa.class_info`, `yasa.function`, `yasa.file_search`, `yasa.api`, `yasa.callees`, `yasa.callers`, `yasa.call_graph`, `yasa.imports`) are proxied through `ToolBroker` with `project_path` pinned server-side, host paths stripped back to snapshot-relative paths, and outputs treated strictly as leads (excluded from `NEGATIVE_PROOF_OPS`, ADR-002).
+- **Additive-only graph enrichment**: When a run's YASA cache is ready (`yasa.mode != off`), `build_index()` supplements unresolved Java call edges (`resolved=0`) from YASA's `codegraph.db` without ever deleting or mutating existing edges (ADR-007).
+- **Optional config in `corvus.yaml`**:
+  ```yaml
+  yasa:
+    mode: auto               # auto | on | off
+    include_decompiled: true
+    auto_install: false
+  ```
+
+---
+
 ## Built-in Audit Skills (15) & Authoring Custom Skills
 
 Inspect built-in skills with `corvus skills list` and `corvus skills show <id>`:
@@ -281,7 +319,7 @@ To add a new vulnerability class, create `skills/<your-skill>/SKILL.md` (plus op
 
 | Command | Description |
 |---|---|
-| `corvus init <repo\|app.jar\|app.war> -w <ws>` | Freeze read-only snapshot (repo or decompiled `.jar`/`.war`), build index, and run prefilter |
+| `corvus init <repo\|app.jar\|app.war> -w <ws>` | Freeze read-only snapshot (repo or decompiled `.jar`/`.war`), build index, prefilter, and prepare YASA (`--yasa`/`--no-yasa`) |
 | `corvus plan -w <ws>` | Show prefilter breakdown, hot methods, and per-role token/cost estimates |
 | `corvus recon [--no-audit] -w <ws>` | Run 3-stage Recon: detect stack conventions & project `discovery_rules.json`, re-index, and audit coverage blind spots |
 | `corvus targets list / add -w <ws>` | List discovered targets (`--kind`, `--source`) or manually add custom entry/sink/config targets into `corvus.yaml` + prefilter |
@@ -293,7 +331,7 @@ To add a new vulnerability class, create `skills/<your-skill>/SKILL.md` (plus op
 | `corvus gaps [--resolve-all --reason ...] -w <ws>` | List open gaps or explicitly waive/resolve them with signed audit trail |
 | `corvus serve -w <ws>` | Launch the live 4-view dual-graph web workbench (with auto-sync) |
 | `corvus graph / report -w <ws>` | Export standalone offline HTML graph and Markdown / JSON reports |
-| `corvus tools jdk / doctor` | Manage multi-JDK profiles and check decompiler / toolchain readiness |
+| `corvus tools jdk / mvn / yasa / doctor` | Manage multi-JDK profiles, Maven cache, YASA-MCP install/prepare, and check toolchain readiness |
 | `corvus eval all --adapter mock` | Run automated benchmark gates across the 4 bundled fixture apps |
 
 ---

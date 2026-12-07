@@ -11,6 +11,8 @@ dist/
 # Local runtime & demo workspaces
 .corvus-demo/
 .corvus/
+.yasamcp/
+.yasa/
 
 # macOS / Editor
 .DS_Store

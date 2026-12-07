@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from .agents.base import AgentAdapter, AgentRequest
 from .agents.prompts import build_summarize_prompt, wrap_untrusted_code
 from .agents.schemas import SummarizeOutput, SummaryDispute
+from .config import CorvusConfig, load_config, resolve_yasa
 from .explore_events import ExploreEventRecorder
 from .mcp_broker import ToolBroker
 from .models import (
@@ -33,6 +34,7 @@ from .models import (
 )
 from .prefilter import build_closure_graph, unit_closure_symbols
 from .store import BlackboardStore
+from .tools.yasa_mcp import yasa_cache_ready
 from .validator import EvidenceInput, Rejection, VerifiedEvidence, resolve_evidence_file, verify_evidence
 
 _CALL_EDGE_KINDS = frozenset({"call", "dispatch", "mapper", "include"})
@@ -772,6 +774,29 @@ def _summary_signature(facts: list[dict[str, Any]], taint_flows: list[dict[str, 
     return json.dumps({"facts": cleaned_facts, "taint_flows": cleaned_flows}, sort_keys=True, ensure_ascii=False)
 
 
+def _resolve_run_dir(store: BlackboardStore, broker: ToolBroker | None) -> Path | None:
+    if broker is not None:
+        return broker.run.run_dir
+    db_path = getattr(store, "db_path", None)
+    if db_path is None or str(db_path) == ":memory:":
+        return None
+    return Path(db_path).parent
+
+
+def _yasa_enabled_for_run(run_dir: Path | None, config: CorvusConfig | None = None) -> bool:
+    if not yasa_cache_ready(run_dir):
+        return False
+    cfg = config
+    if cfg is None and run_dir is not None:
+        cfg_path = run_dir / "corvus.yaml"
+        if cfg_path.is_file():
+            try:
+                cfg = load_config(cfg_path)
+            except Exception:
+                cfg = None
+    return resolve_yasa(cfg).mode != "off"
+
+
 def handle_summary_dispute(
     store: BlackboardStore,
     run_id: str,
@@ -790,6 +815,7 @@ def handle_summary_dispute(
     model: str = "",
     closure_depth: int = 12,
     attempt_ref: str | None = None,
+    config: CorvusConfig | None = None,
 ) -> DisputeResolution:
     """Re-evaluate a disputed summary using verified dispute evidence; cascade-invalidate if changed."""
     store.get_run(run_id)
@@ -813,12 +839,18 @@ def handle_summary_dispute(
         )
 
     # 2. Run an independent re-summarize attempt with the dispute evidence attached
-    eff_run_dir = broker.run.run_dir if broker else (store.db_path.parent if getattr(store, "db_path", None) else None)
+    eff_run_dir = _resolve_run_dir(store, broker)
     code_snippet = _read_symbol_source(store, src_root, old.symbol_id, run_dir=eff_run_dir)
     callees = _downstream_callee_summaries(
         store, old.symbol_id, skill.id, exclude_id=old.id, closure_depth=closure_depth,
     )
-    prompt = build_summarize_prompt(skill, list(active_refs), code_snippet, callees)
+    prompt = build_summarize_prompt(
+        skill,
+        list(active_refs),
+        code_snippet,
+        callees,
+        yasa_enabled=_yasa_enabled_for_run(eff_run_dir, config),
+    )
     dispute_block = wrap_untrusted_code(
         f"针对摘要 {old.id} 的异议与已校验代码证据",
         json.dumps(
@@ -1051,6 +1083,7 @@ def make_summary_handler(
     model: str = "",
     closure_depth: int = 12,
     confirm_over: int = 20,
+    config: CorvusConfig | None = None,
 ):
     """Build a T10 `BlackboardScheduler(summary_handler=...)` callback (supports queued disputes)."""
     def handler(
@@ -1108,6 +1141,7 @@ def make_summary_handler(
                 model=model,
                 closure_depth=closure_depth,
                 attempt_ref=f"{task.id}#{attempt_no}",
+                config=config,
             )
 
         skill_id = task.question if task.question in skills else next(iter(skills))
@@ -1123,7 +1157,13 @@ def make_summary_handler(
         callees = _downstream_callee_summaries(
             store, task.symbol_id, skill.id, closure_depth=closure_depth,
         )
-        prompt = build_summarize_prompt(skill, list(dict.fromkeys(active_refs)), code_snippet, callees)
+        prompt = build_summarize_prompt(
+            skill,
+            list(dict.fromkeys(active_refs)),
+            code_snippet,
+            callees,
+            yasa_enabled=_yasa_enabled_for_run(broker.run.run_dir, config),
+        )
         req = AgentRequest(
             role="summarize",
             system=prompt.system,

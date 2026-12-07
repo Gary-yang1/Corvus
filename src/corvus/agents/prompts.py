@@ -32,6 +32,15 @@ TOOL_RULE = (
     "用 `q.symbol` / `q.callers` / `q.callees` / `q.impls` / `q.filters` / `q.mapper` 查索引；"
     "仅在存在外部 JAR/WAR 二进制制品时才使用 `decompile.*`。"
 )
+YASA_TOOL_RULE = (
+    "YASA 辅助工具指引：当 `q.callers` / `q.callees` / `q.impls` 出现断链、接口多态、泛型、混淆短名或深层调用链时，"
+    "优先用 `yasa.call_graph` / `yasa.callers` / `yasa.callees` 追调用链，"
+    "用 `yasa.class_info` / `yasa.function` / `yasa.api` / `yasa.search_symbol` 快速定位类、方法、API 定义与符号"
+    "（`yasa.file_search` / `yasa.imports` 可按关键词找文件、查看导入）。"
+    "ADR-002 红线：YASA 返回只是高精度线索，不是证据——"
+    "最终漏洞或安全结论仍必须用 `fs.read_lines` 核验快照源码并提交 code/config 证据；"
+    "严禁仅凭 `yasa.*` 查空判定安全，否定性检索仍用 `q.filters` / `q.config` / `fs.grep`（`yasa.*` 查空不计入否定性证明）。"
+)
 
 ROLE_INTRO = {
     "recon": (
@@ -73,8 +82,9 @@ def output_contract(role: str) -> str:
     return f"## 输出契约（JSON Schema）\n{JSON_RULE}\n{schema}"
 
 
-def _system(role: str) -> str:
-    return f"{ROLE_INTRO[role]}\n\n{TOOL_RULE}\n{INJECTION_RULE}\n{JSON_RULE}"
+def _system(role: str, *, yasa_enabled: bool = False) -> str:
+    yasa_rule = f"{YASA_TOOL_RULE}\n" if yasa_enabled else ""
+    return f"{ROLE_INTRO[role]}\n\n{TOOL_RULE}\n{yasa_rule}{INJECTION_RULE}\n{JSON_RULE}"
 
 
 def _references(skill: SkillSpec, active_refs: list[str]) -> str:
@@ -96,7 +106,8 @@ def _join(*parts: str) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-def build_recon_prompt(skills: list[SkillSpec], index_overview: str, deps: str | list[str], tree: str) -> Prompt:
+def build_recon_prompt(skills: list[SkillSpec], index_overview: str, deps: str | list[str], tree: str,
+                       *, yasa_enabled: bool = False) -> Prompt:
     blocks = []
     for s in skills:
         refs = "\n".join(f"- {rel}（{ref.title}）" for rel, ref in s.references.items()) or "- （无）"
@@ -136,13 +147,15 @@ def build_recon_prompt(skills: list[SkillSpec], index_overview: str, deps: str |
         wrap_untrusted_code("快照目录树", tree),
         output_contract("recon"),
     )
-    return Prompt(_system("recon"), user)
+    return Prompt(_system("recon", yasa_enabled=yasa_enabled), user)
 
 
 def build_recon_audit_prompt(
     skills: list[SkillSpec],
     coverage_report: str,
     applied_rules: Any = None,
+    *,
+    yasa_enabled: bool = False,
 ) -> Prompt:
     """Phase 3 coverage anomaly audit prompt: inspect blind spots and emit targeted `extra_targets`/`extra_rules`."""
     enabled_lines = "\n".join(f"- `{s.id}`（{s.unit_mode}）：{s.title}" for s in skills)
@@ -171,11 +184,11 @@ def build_recon_audit_prompt(
         wrap_untrusted_code("确定性索引覆盖率异常报告", coverage_report),
         output_contract("recon_audit"),
     )
-    return Prompt(_system("recon_audit"), user)
+    return Prompt(_system("recon_audit", yasa_enabled=yasa_enabled), user)
 
 
 def build_summarize_prompt(skill: SkillSpec, active_refs: list[str], symbol_code: str,
-                           callee_summaries: list[MethodSummary | dict]) -> Prompt:
+                           callee_summaries: list[MethodSummary | dict], *, yasa_enabled: bool = False) -> Prompt:
     callees = [c.model_dump(mode="json", include={"id", "symbol_id", "facts", "taint_flows", "status"})
                if isinstance(c, MethodSummary) else c for c in callee_summaries]
     user = _join(
@@ -188,12 +201,13 @@ def build_summarize_prompt(skill: SkillSpec, active_refs: list[str], symbol_code
                             json.dumps(callees, ensure_ascii=False, indent=2)) if callees else "",
         output_contract("summarize"),
     )
-    return Prompt(_system("summarize"), user)
+    return Prompt(_system("summarize", yasa_enabled=yasa_enabled), user)
 
 
 def build_analyze_prompt(skill: SkillSpec, active_refs: list[str], unit: AuditUnit, conventions: list[Convention],
                          path_summaries: list[MethodSummary], shared_facts: list[SharedFact],
-                         prev_rejection: str | None = None, target: TargetSymbol | None = None) -> Prompt:
+                         prev_rejection: str | None = None, target: TargetSymbol | None = None,
+                         *, yasa_enabled: bool = False) -> Prompt:
     steps = "\n".join(f"- `{st.id}` {st.title}：{st.ask}（允许的依据：{', '.join(st.accepts)}）"
                       for st in skill.required_steps)
     confirmed = [c for c in conventions if c.status == "confirmed"]
@@ -225,11 +239,11 @@ def build_analyze_prompt(skill: SkillSpec, active_refs: list[str], unit: AuditUn
          "请按快照原文修正证据的行号或原文后重新提交完整输出。") if prev_rejection else "",
         output_contract("analyze"),
     )
-    return Prompt(_system("analyze"), user)
+    return Prompt(_system("analyze", yasa_enabled=yasa_enabled), user)
 
 
 def build_challenge_prompt(skill: SkillSpec, active_refs: list[str], hypothesis: HypothesisRecord,
-                           verified_evidences: list[EvidenceRecord]) -> Prompt:
+                           verified_evidences: list[EvidenceRecord], *, yasa_enabled: bool = False) -> Prompt:
     """Blind challenge: claim + verified evidence quotes + challenge section only (no analyze context)."""
     ev_blocks = []
     for ev in verified_evidences:
@@ -247,11 +261,14 @@ def build_challenge_prompt(skill: SkillSpec, active_refs: list[str], hypothesis:
         "请独立使用 corvus-mcp 工具检索反证（全局拦截器、过滤器、类型约束、白名单、已修复版本、前置条件互斥等）。",
         output_contract("challenge"),
     )
-    return Prompt(_system("challenge"), user)
+    return Prompt(_system("challenge", yasa_enabled=yasa_enabled), user)
 
 
-def build_simple_prompt(role: str, skill: SkillSpec, body: str) -> Prompt:
-    """Rank / followup prompts: role intro + skill criteria + one wrapped data block."""
+def build_simple_prompt(role: str, skill: SkillSpec, body: str, *, yasa_enabled: bool = False) -> Prompt:
+    """Rank / followup prompts: role intro + skill criteria + one wrapped data block.
+
+    YASA guidance only applies to `followup`: the ranker just scores the supplied material and has no tool access.
+    """
     intro = {
         "rank": "你是 corvus 的 Ranker Agent：只给出 0–3 的可疑度评分与一句理由，评分只影响调度顺序。",
         "followup": (
@@ -260,4 +277,5 @@ def build_simple_prompt(role: str, skill: SkillSpec, body: str) -> Prompt:
         ),
     }[role]
     user = _join(_skill_header(skill), _criteria(skill), wrap_untrusted_code("任务材料", body), output_contract(role))
-    return Prompt(f"{intro}\n\n{INJECTION_RULE}\n{JSON_RULE}", user)
+    yasa_rule = f"{YASA_TOOL_RULE}\n" if yasa_enabled and role == "followup" else ""
+    return Prompt(f"{intro}\n\n{yasa_rule}{INJECTION_RULE}\n{JSON_RULE}", user)

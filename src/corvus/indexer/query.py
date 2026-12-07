@@ -10,6 +10,7 @@ from . import IndexedSymbol, IndexSummary, MapperStatement, SinkSite, _Index
 from .config_dep_index import index_config_dependencies, index_java_controls
 from .java_index import JavaIndex
 from .mybatis_index import index_mybatis
+from .yasa_enrichment import YasaEnrichmentReport, enrich_unresolved_edges_from_yasa
 from ..models import EdgeRecord, SymbolRecord, TargetSymbol, java_symbol_id
 from ..store import BlackboardStore
 
@@ -26,6 +27,7 @@ def build_index(
     extra_rules: Any = None,
     run_dir: Path | None = None,
     include_decompiled: bool = True,
+    enrich_yasa: bool = True,
 ) -> IndexSummary:
     """Index the immutable source snapshot and any materialized in-scope `decompiled/` files."""
     store.get_run(run_id)
@@ -36,33 +38,32 @@ def build_index(
     rel_paths: dict[Path, str] = {p: p.relative_to(root).as_posix() for p in src_paths}
     all_paths: list[Path] = list(src_paths)
 
-    if include_decompiled:
-        eff_run_dir = (
-            Path(run_dir).resolve()
-            if run_dir is not None
-            else (
-                store.db_path.parent.resolve()
-                if getattr(store, "db_path", None)
-                else (root.parent if root.name == "src" else None)
-            )
+    eff_run_dir = (
+        Path(run_dir).resolve()
+        if run_dir is not None
+        else (
+            store.db_path.parent.resolve()
+            if getattr(store, "db_path", None) and str(store.db_path) != ":memory:"
+            else (root.parent if root.name == "src" else None)
         )
-        if eff_run_dir is not None:
-            decompiled_root = (eff_run_dir / "decompiled").resolve()
-            if decompiled_root.is_dir():
-                for rec in store.list_files():
-                    if not rec.in_scope or rec.origin != "decompiled":
-                        continue
-                    norm = rec.path.replace("\\", "/").lstrip("./")
-                    if not norm.startswith("decompiled/"):
-                        continue
-                    try:
-                        cand = (eff_run_dir / norm).resolve()
-                    except OSError:
-                        continue
-                    if cand.is_relative_to(decompiled_root) and not cand.is_symlink() and cand.is_file():
-                        if cand not in rel_paths:
-                            rel_paths[cand] = norm
-                            all_paths.append(cand)
+    )
+    if include_decompiled and eff_run_dir is not None:
+        decompiled_root = (eff_run_dir / "decompiled").resolve()
+        if decompiled_root.is_dir():
+            for rec in store.list_files():
+                if not rec.in_scope or rec.origin != "decompiled":
+                    continue
+                norm = rec.path.replace("\\", "/").lstrip("./")
+                if not norm.startswith("decompiled/"):
+                    continue
+                try:
+                    cand = (eff_run_dir / norm).resolve()
+                except OSError:
+                    continue
+                if cand.is_relative_to(decompiled_root) and not cand.is_symlink() and cand.is_file():
+                    if cand not in rel_paths:
+                        rel_paths[cand] = norm
+                        all_paths.append(cand)
 
     all_paths.sort(key=lambda p: rel_paths[p])
     java_paths = [path for path in all_paths if path.suffix == ".java"]
@@ -97,9 +98,13 @@ def build_index(
             "ON CONFLICT (id) DO UPDATE SET detail_json=excluded.detail_json",
             ((key, json.dumps(value, ensure_ascii=False, sort_keys=True)) for key, value in index.details.items()),
         )
+    added_yasa_edges = 0
+    if enrich_yasa and eff_run_dir is not None:
+        enrichment = enrich_unresolved_edges_from_yasa(store, run_id, eff_run_dir)
+        added_yasa_edges = enrichment.added_edges
     return IndexSummary(
         run_id=run_id, files=len(set(java_paths) | mappers | settings),
-        symbols=len(index.symbols), edges=len(index.edges), targets=len(index.targets),
+        symbols=len(index.symbols), edges=len(index.edges) + added_yasa_edges, targets=len(index.targets),
         unresolved_edges=sum(not edge.resolved for edge in index.edges.values()),
     )
 

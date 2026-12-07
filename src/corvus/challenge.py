@@ -20,6 +20,7 @@ from .agents.prompts import (
     INJECTION_RULE,
     JSON_RULE,
     ROLE_INTRO,
+    YASA_TOOL_RULE,
     Prompt,
     build_challenge_prompt,
     build_simple_prompt,
@@ -27,6 +28,7 @@ from .agents.prompts import (
     wrap_untrusted_code,
 )
 from .agents.schemas import ChallengeOutput, RankOutput
+from .config import CorvusConfig, load_config, resolve_yasa
 from .explore_events import ExploreEventRecorder
 from .mcp_broker import ToolBroker
 from .models import (
@@ -47,6 +49,7 @@ from .models import (
 from .scoring import compute_hypothesis_score
 from .store import BlackboardStore
 from .summaries import InvalidationReport, invalidate_summary
+from .tools.yasa_mcp import yasa_cache_ready
 from .validator import EvidenceInput, Rejection, VerifiedEvidence, build_relevance_context, verify_evidence
 
 
@@ -83,11 +86,36 @@ def _next_challenge_id(store: BlackboardStore) -> str:
     return f"C-{max_num + 1:03d}"
 
 
+def _resolve_run_dir(store: BlackboardStore, broker: ToolBroker | None) -> Path | None:
+    if broker is not None:
+        return broker.run.run_dir
+    db_path = getattr(store, "db_path", None)
+    if db_path is None or str(db_path) == ":memory:":
+        return None
+    return Path(db_path).parent
+
+
+def _yasa_enabled_for_run(run_dir: Path | None, config: CorvusConfig | None = None) -> bool:
+    if not yasa_cache_ready(run_dir):
+        return False
+    cfg = config
+    if cfg is None and run_dir is not None:
+        cfg_path = run_dir / "corvus.yaml"
+        if cfg_path.is_file():
+            try:
+                cfg = load_config(cfg_path)
+            except Exception:
+                cfg = None
+    return resolve_yasa(cfg).mode != "off"
+
+
 def build_summary_challenge_prompt(
     skill: SkillSpec,
     active_refs: list[str],
     summary: MethodSummary,
     verified_evidences: list[EvidenceRecord],
+    *,
+    yasa_enabled: bool = False,
 ) -> Prompt:
     """Blind challenge prompt for a high-citation MethodSummary (isolated from summarize/analyze history)."""
     ev_blocks = []
@@ -121,7 +149,8 @@ def build_summary_challenge_prompt(
         "请独立核查是否存在遗漏分支、全局控制或类型约束能推翻上述方法摘要结论。",
         output_contract("challenge"),
     ]
-    system = f"{ROLE_INTRO['challenge']}\n\n{INJECTION_RULE}\n{JSON_RULE}"
+    yasa_rule = f"{YASA_TOOL_RULE}\n" if yasa_enabled else ""
+    system = f"{ROLE_INTRO['challenge']}\n\n{yasa_rule}{INJECTION_RULE}\n{JSON_RULE}"
     return Prompt(system, "\n\n".join(p for p in parts if p))
 
 
@@ -206,6 +235,7 @@ def run_challenge_for_hypothesis(
     timeout_s: int = 600,
     events: ExploreEventRecorder | None = None,
     prune_score_threshold: float = 0.20,
+    config: CorvusConfig | None = None,
 ) -> ChallengeResult:
     """Run a strictly context-isolated blind Challenge against a Hypothesis and update its score."""
     store.get_run(run_id)
@@ -218,7 +248,14 @@ def run_challenge_for_hypothesis(
     linked_ids = [lnk.evidence_id for lnk in links]
     verified_evs = [ev for ev in store.list_evidence(linked_ids) if ev.status == "verified"]
 
-    prompt = build_challenge_prompt(skill, list(active_refs), hyp, verified_evs)
+    eff_run_dir = _resolve_run_dir(store, broker)
+    prompt = build_challenge_prompt(
+        skill,
+        list(active_refs),
+        hyp,
+        verified_evs,
+        yasa_enabled=_yasa_enabled_for_run(eff_run_dir, config),
+    )
     eff_model = model or getattr(adapter, "name", "")
     req = AgentRequest(
         role="challenge",
@@ -355,6 +392,7 @@ def run_challenge_for_summary(
     force_invalidate: bool = False,
     confirm_over: int = 20,
     events: ExploreEventRecorder | None = None,
+    config: CorvusConfig | None = None,
 ) -> SummaryChallengeResult:
     """Blind-challenge a high-citation MethodSummary; if refuted with valid evidence, cascade-invalidate."""
     store.get_run(run_id)
@@ -365,7 +403,14 @@ def run_challenge_for_summary(
     eff_src_root = src_root or (broker.run.src_root if broker else None)
 
     verified_evs = [ev for ev in store.list_evidence(summary.evidence_ids) if ev.status == "verified"]
-    prompt = build_summary_challenge_prompt(skill, list(active_refs), summary, verified_evs)
+    eff_run_dir = _resolve_run_dir(store, broker)
+    prompt = build_summary_challenge_prompt(
+        skill,
+        list(active_refs),
+        summary,
+        verified_evs,
+        yasa_enabled=_yasa_enabled_for_run(eff_run_dir, config),
+    )
     eff_model = model or getattr(adapter, "name", "")
     req = AgentRequest(
         role="challenge",
@@ -567,6 +612,7 @@ def make_challenge_handler(
     confirm_over: int = 20,
     model: str = "",
     timeout_s: int = 600,
+    config: CorvusConfig | None = None,
 ):
     """Build a T10 `BlackboardScheduler(challenge_handler=...)` callback for both hypotheses and summaries."""
     def handler(
@@ -599,6 +645,7 @@ def make_challenge_handler(
                 store, run_id, summary.id, skill, active_refs, adapter, broker,
                 src_root=src_root, attempt_ref=attempt_ref, attempt_token=attempt_token,
                 model=model, force_invalidate=force_invalidate, confirm_over=confirm_over, events=events,
+                config=config,
             )
         hyp = store.get_hypothesis(task.symbol_id)
         unit = store.get_unit(hyp.unit_id)
@@ -613,7 +660,7 @@ def make_challenge_handler(
         return run_challenge_for_hypothesis(
             store, run_id, hyp.id, skill, active_refs, adapter, broker,
             src_root=src_root, attempt_ref=attempt_ref, attempt_token=attempt_token,
-            model=model, timeout_s=timeout_s, events=events,
+            model=model, timeout_s=timeout_s, events=events, config=config,
         )
 
     return handler

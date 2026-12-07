@@ -36,7 +36,7 @@ from .agents.schemas import (
     ReconOutput,
     StepAnswer,
 )
-from .config import CorvusConfig
+from .config import CorvusConfig, resolve_yasa
 from .deps_fetcher import MaterializeReport, materialize_dependency_jars
 from .discovery import (
     DiscoveryRules,
@@ -81,6 +81,7 @@ from .store import BlackboardStore
 from .summaries import add_task_dependencies
 from .tools.decompiler import DecompilerAdapter
 from .tools.protocol import RunContext
+from .tools.yasa_mcp import YasaMcpAdapter, yasa_cache_ready
 from .validator import (
     EvidenceInput,
     Rejection,
@@ -300,6 +301,42 @@ class BlackboardScheduler:
                 conn.execute(ddl)
 
     # ---------------------------------------------------------------- helpers
+
+    def _yasa_enabled(self) -> bool:
+        return resolve_yasa(self.config).mode != "off" and yasa_cache_ready(self.run_dir)
+
+    def _refresh_yasa_cache_if_enabled(
+        self,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> str | None:
+        """Refresh `<run_dir>/.yasa/` after new decompiled JARs are indexed; never blocks recon."""
+        def _emit(msg: str) -> None:
+            if on_progress is not None:
+                try:
+                    on_progress(msg)
+                except Exception:
+                    pass
+
+        try:
+            if resolve_yasa(self.config).mode == "off":
+                return None
+            adapter = YasaMcpAdapter.from_config(self.config)
+            if not adapter.doctor().available:
+                return None
+            for existing in self._broker_adapters:
+                if isinstance(existing, YasaMcpAdapter):
+                    existing.close()
+            try:
+                _emit("刷新 YASA 隔离缓存以同步新增反编译文件...")
+                res = adapter.prepare(RunContext(self.store, self.run_id, self.src_root, self.run_dir))
+                _emit(f"YASA 缓存已刷新（{res.files} 文件：{res.detail}）")
+                return res.detail
+            finally:
+                adapter.close()
+        except Exception as exc:
+            logger.warning("YASA cache refresh failed for run %s: %s", self.run_id, exc)
+            _emit(f"YASA 缓存刷新失败（已跳过，不阻断 recon）：{exc}")
+            return None
 
     def _adapter_for(self, role: str) -> AgentAdapter:
         candidates = [role]
@@ -1004,6 +1041,7 @@ class BlackboardScheduler:
                 list(self.skills.values()),
                 anomalies_report,
                 merged_rules,
+                yasa_enabled=self._yasa_enabled(),
             )
             req = AgentRequest(
                 role=role,
@@ -1088,6 +1126,9 @@ class BlackboardScheduler:
                     )
                     self._invalidate_closure_graph()
                     reindexed = True
+
+                if dep_report.materialized and reindexed:
+                    self._refresh_yasa_cache_if_enabled(on_progress=on_progress)
 
                 added_targets, rejected_targets = self._persist_extra_targets(
                     audit_parsed.extra_targets, source="recon_audit",
@@ -1187,7 +1228,13 @@ class BlackboardScheduler:
         try:
             _emit(f"Phase 1/3 · Recon 侦察框架与发现规则 ({self._adapter_for(role).name})")
             overview, deps, tree = self._build_recon_context()
-            prompt = build_recon_prompt(list(self.skills.values()), overview, deps, tree)
+            prompt = build_recon_prompt(
+                list(self.skills.values()),
+                overview,
+                deps,
+                tree,
+                yasa_enabled=self._yasa_enabled(),
+            )
             req = AgentRequest(
                 role=role,
                 system=prompt.system,
@@ -1354,6 +1401,9 @@ class BlackboardScheduler:
             )
             self._invalidate_closure_graph()
             reindexed = True
+
+        if p2_dep_report.materialized and reindexed:
+            self._refresh_yasa_cache_if_enabled(on_progress=on_progress)
 
         if reindexed or clean_rules.fallback_keywords or phase1_added_targets:
             _emit("Phase 2/3 · 增量预筛生成审计单元...")
@@ -1721,7 +1771,7 @@ class BlackboardScheduler:
         active_refs = self._active_refs_for_skill(w_store, skill)
         prompt = build_analyze_prompt(
             skill, active_refs, unit, conventions, path_summaries, shared_facts,
-            prev_rejection=prev_rej, target=target,
+            prev_rejection=prev_rej, target=target, yasa_enabled=self._yasa_enabled(),
         )
         req = AgentRequest(
             role=role,
@@ -1913,7 +1963,7 @@ class BlackboardScheduler:
             f"question: {task.question}",
             f"previous_rejection: {prev_rej}" if prev_rej else "",
         ]))
-        prompt = build_simple_prompt("followup", skill, body)
+        prompt = build_simple_prompt("followup", skill, body, yasa_enabled=self._yasa_enabled())
         req = AgentRequest(
             role=role,
             system=prompt.system,

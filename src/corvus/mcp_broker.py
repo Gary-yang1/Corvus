@@ -1,6 +1,7 @@
 """Lease-bound access and append-only auditing for static snapshot tools."""
 
 import asyncio
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -14,10 +15,21 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from .config import CorvusConfig, load_config
+from .config import CorvusConfig, load_config, resolve_yasa
 from .models import ToolCallRecord
 from .store import BlackboardStore
-from .tools import BuiltinIndexAdapter, DecompilerAdapter, OperationSpec, RunContext, ToolAdapter, ToolOutput, truncate_and_persist
+from .tools import (
+    BuiltinIndexAdapter,
+    DecompilerAdapter,
+    OperationSpec,
+    RunContext,
+    ToolAdapter,
+    ToolOutput,
+    YasaMcpAdapter,
+    truncate_and_persist,
+    yasa_cache_ready,
+    yasa_cache_status,
+)
 from .tools.builtin_index import resolve_readable_path, resolve_snapshot_path
 from .tools.protocol import canonical_json
 
@@ -76,16 +88,33 @@ def default_adapters(
     config: CorvusConfig | None = None,
     *,
     store: BlackboardStore | None = None,
+    run_dir: Path | None = None,
 ) -> list[ToolAdapter]:
     """Built-in read-only tool adapters shared by CLI, server, and stdio MCP.
 
     When `store` is supplied and has no registered binary artifacts, decompiler operations are
     omitted so agents do not mistakenly invoke `decompile.class` on plain source files.
     """
+    if config is None and run_dir is not None:
+        config_path = run_dir / "corvus.yaml"
+        if config_path.is_file():
+            config = load_config(config_path)
     adapters: list[ToolAdapter] = [BuiltinIndexAdapter()]
     if store is None or store.list_artifacts():
         adapters.append(DecompilerAdapter.from_config(config) if config is not None else DecompilerAdapter())
+    if run_dir is not None and yasa_cache_ready(run_dir) and resolve_yasa(config).mode != "off":
+        yasa = YasaMcpAdapter.from_config(config)
+        if yasa.doctor().available:
+            adapters.append(yasa)
     return adapters
+
+
+def _yasa_cache_generation(run_dir: Path) -> tuple[str, str] | None:
+    status = yasa_cache_status(run_dir)
+    fingerprint, prepared_at = status["fingerprint"], status["prepared_at"]
+    if status["status"] == "ready" and fingerprint and prepared_at:
+        return fingerprint, prepared_at
+    return None
 
 
 class ToolBroker:
@@ -104,8 +133,12 @@ class ToolBroker:
         self.max_calls = max_calls
         self.max_tool_seconds = max_tool_seconds
         self.allowed_operations = frozenset(allowed_operations) if allowed_operations is not None else None
+        self._closed = False
+        self._adapters = tuple(
+            default_adapters(store=run.store, run_dir=run.run_dir) if adapters is None else adapters
+        )
         self._operations: dict[str, tuple[ToolAdapter, OperationSpec]] = {}
-        for adapter in default_adapters(store=run.store) if adapters is None else adapters:
+        for adapter in self._adapters:
             for operation in adapter.operations():
                 if operation.name in self._operations:
                     raise ValueError(f"duplicate tool operation: {operation.name}")
@@ -130,6 +163,21 @@ class ToolBroker:
                 connection.execute(
                     "ALTER TABLE mcp_attempt_usage ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0"
                 )
+
+    def __enter__(self) -> "ToolBroker":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with ExitStack() as stack:
+            for adapter in self._adapters:
+                if close := getattr(adapter, "close", None):
+                    stack.callback(close)
 
     def _operation_allowed(self, spec: OperationSpec) -> bool:
         return spec.read_only and (self.allowed_operations is None or spec.name in self.allowed_operations)
@@ -282,6 +330,8 @@ class ToolBroker:
         self, op: str, args: dict[str, Any], *, attempt_ref: str | None = None,
         attempt_token: str | None = None, cursor: int = 0,
     ) -> ToolInvocation:
+        if self._closed:
+            raise RuntimeError("tool broker is closed")
         started = monotonic()
         operation = self._operations.get(op)
         record = ToolCallRecord(
@@ -320,10 +370,22 @@ class ToolBroker:
 
         canonical_args = canonical_json(arguments)
         record.args_norm = canonical_json({**arguments, "cursor": cursor}) if cursor else canonical_args
-        key = (adapter.name, adapter.version, self.run.run_id, op, canonical_args)
+        cacheable = spec.cacheable
+        cache_args = canonical_args
+        generation = None
+        if isinstance(adapter, YasaMcpAdapter):
+            health = adapter.doctor()
+            if not health.available:
+                return self._finish(record, started, error=health.detail)
+            generation = _yasa_cache_generation(self.run.run_dir)
+            cacheable = generation is not None
+            if cacheable:
+                # A rebuild can replace the index without changing its input bytes or the adapter version.
+                cache_args = canonical_json([generation, arguments])
+        key = (adapter.name, adapter.version, self.run.run_id, op, cache_args)
         store = self.run.store
         cached = None
-        if spec.cacheable:
+        if cacheable:
             cached = store.conn.execute(
                 "SELECT output_text FROM mcp_result_cache "
                 "WHERE tool = ? AND version = ? AND run_id = ? AND op = ? AND args_norm = ?",
@@ -331,6 +393,8 @@ class ToolBroker:
             ).fetchone()
         try:
             full = cached["output_text"] if cached is not None else adapter.call(self.run, op, arguments).text
+            if generation is not None and generation != _yasa_cache_generation(self.run.run_dir):
+                raise ValueError("YASA cache changed during the query; retry with the prepared index")
         except (ValueError, OSError) as error:
             # Keep OS paths out of the result. A failed operation cannot serve as evidence.
             if isinstance(error, FileNotFoundError):
@@ -348,7 +412,7 @@ class ToolBroker:
         record.result_sha256 = sha256(full.encode("utf-8")).hexdigest()
         record.cache_hit = cached is not None
         with store.transaction(immediate=True):
-            if spec.cacheable and cached is None:
+            if cacheable and cached is None:
                 store.conn.execute("INSERT OR IGNORE INTO mcp_result_cache VALUES (?, ?, ?, ?, ?, ?)", (*key, full))
             return self._finish(record, started, output)
 
@@ -423,15 +487,15 @@ def main() -> None:
             raise SystemExit("run.db must contain exactly one audit run")
         run = RunContext(store, runs[0]["id"], src_root, run_dir)
         per_attempt = config.tools.get("per_attempt", {})
-        broker = ToolBroker(
+        with ToolBroker(
             run,
-            adapters=default_adapters(config, store=store),
+            adapters=default_adapters(config, store=store, run_dir=run_dir),
             max_calls=int(per_attempt.get("max_calls", 60)),
             max_tool_seconds=float(per_attempt.get("max_tool_seconds", 300)),
-        )
-        if broker.validate_attempt_token(token) is None:
-            raise SystemExit("invalid or expired CORVUS_ATTEMPT_TOKEN")
-        asyncio.run(_serve_stdio(broker, token))
+        ) as broker:
+            if broker.validate_attempt_token(token) is None:
+                raise SystemExit("invalid or expired CORVUS_ATTEMPT_TOKEN")
+            asyncio.run(_serve_stdio(broker, token))
 
 
 if __name__ == "__main__":

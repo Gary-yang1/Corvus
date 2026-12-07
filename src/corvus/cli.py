@@ -36,10 +36,10 @@ from rich.table import Column, Table
 from . import __version__
 from .agents import AgentRequest, MockAgentAdapter, make_adapter
 from .agents.base import compact_single_line, effective_cli_model, format_tool_call_brief
-from .config import (MAVEN_MODES, ArtifactConfig, CorvusConfig, apply_jdk_choice, apply_maven_choice,
-                     default_config, detect_jdk_version, detect_maven_version, discover_local_jdks,
-                     discover_local_mavens, load_config, normalize_jdk_home, normalize_maven_bin, resolve_jdk,
-                     resolve_maven, save_config)
+from .config import (MAVEN_MODES, YASA_MODES, ArtifactConfig, CorvusConfig, apply_jdk_choice, apply_maven_choice,
+                     apply_yasa_choice, default_config, default_yasa_home, detect_jdk_version, detect_maven_version,
+                     discover_local_jdks, discover_local_mavens, discover_local_yasa, load_config, normalize_jdk_home,
+                     normalize_maven_bin, resolve_jdk, resolve_maven, resolve_yasa, save_config)
 from .models import AuditRun, Convention, Project, RunStatus, UnitStatus
 from .skills import builtin_skills_dir
 from .store import BlackboardStore
@@ -54,9 +54,12 @@ app = typer.Typer(help="corvus — evidence-checked multi-agent Java security au
 skills_app = typer.Typer(help="Audit skills (skills/*/SKILL.md)", no_args_is_help=True)
 targets_app = typer.Typer(help="Indexed and custom audit targets (entry / sink / config)", no_args_is_help=True)
 tools_app = typer.Typer(help="External tool health", no_args_is_help=True)
+yasa_app = typer.Typer(help="YASA-MCP codegraph & call-graph assistant (installed in project .yasamcp/)",
+                       add_completion=False)
 app.add_typer(skills_app, name="skills")
 app.add_typer(targets_app, name="targets")
 app.add_typer(tools_app, name="tools")
+tools_app.add_typer(yasa_app, name="yasa")
 
 console = Console(width=140)
 WorkspaceOpt = typer.Option(None, "--workspace", "-w", help="Run directory or workspace holding `current`")
@@ -112,11 +115,18 @@ class Workspace:
         self.store = BlackboardStore(run_dir / "run.db")
         self.run_id = run_dir.name
         self.reports_dir = run_dir / "reports"        # incremental baselines look for exported reports here
+        self._brokers: list[Any] = []
 
     def __enter__(self) -> "Workspace":
         return self
 
     def __exit__(self, *exc) -> None:
+        for broker in self._brokers:
+            try:
+                broker.close()
+            except Exception:
+                pass
+        self._brokers.clear()
         self.store.close()
 
     def skills(self):
@@ -130,12 +140,14 @@ class Workspace:
         max_calls = int(per_attempt.get("max_calls", 60))
         max_tool_seconds = float(per_attempt.get("max_tool_seconds", 300))
         db = store or self.store
-        return ToolBroker(
+        broker = ToolBroker(
             RunContext(db, self.run_id, self.src, self.run_dir),
-            adapters=default_adapters(self.config, store=db),
+            adapters=default_adapters(self.config, store=db, run_dir=self.run_dir),
             max_calls=max_calls,
             max_tool_seconds=max_tool_seconds,
         )
+        self._brokers.append(broker)
+        return broker
 
 
 def _open(workspace: Path | None) -> Workspace:
@@ -246,6 +258,18 @@ def init(
                                                   help="Optional Maven settings.xml path (private repos / mirrors)"),
     maven_mode: Optional[str] = typer.Option(None, "--maven-mode",
                                              help="Dependency JAR materialization mode: download | local_only | disabled"),
+    yasa: Optional[bool] = typer.Option(
+        None, "--yasa/--no-yasa",
+        help="Enable or disable YASA-MCP codegraph indexing (default: auto when installed)",
+    ),
+    yasa_install: bool = typer.Option(
+        False, "--yasa-install",
+        help="Auto-install YASA-MCP into project .yasamcp/ if missing",
+    ),
+    yasa_home: Optional[Path] = typer.Option(
+        None, "--yasa-home",
+        help="Custom YASA-MCP installation directory (default: <project_root>/.yasamcp/)",
+    ),
     base: Optional[str] = typer.Option(None, help="Baseline run dir (or 'latest') for incremental audit"),
     workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Workspace dir (default ./.corvus)"),
     custom_dir: Optional[Path] = typer.Option(None, help="Custom SKILL.md directory"),
@@ -259,7 +283,7 @@ def init(
     from .indexer.query import build_index
     from .prefilter import generate_and_prefilter_units
     from .snapshot import freeze_skills_snapshot, freeze_source_snapshot
-    from .tools import DecompilerAdapter, RunContext
+    from .tools import DecompilerAdapter, RunContext, YasaMcpAdapter, ensure_yasa_ready
     from .tools.decompiler import (
         SOURCE_ENGINES,
         discover_cached_decompiler,
@@ -278,6 +302,8 @@ def init(
             _fail("--commit is only supported for git repositories, not .jar/.war archives")
     elif packages or include_libs:
         _fail("--package and --include-lib are only supported when auditing a .jar/.war archive")
+    if yasa is False and yasa_install:
+        _fail("cannot combine --no-yasa with --yasa-install")
 
     normalized_engine: str | None = None
     if decompiler_engine is not None:
@@ -319,6 +345,10 @@ def init(
                 apply_maven_choice(cfg, mvn)
         if "decompiler" in seed_cfg.tools and "decompiler" not in cfg.tools:
             cfg.tools["decompiler"] = dict(seed_cfg.tools["decompiler"])
+        if seed_cfg.yasa.model_fields_set or "yasa" in seed_cfg.tools:
+            cfg.yasa = seed_cfg.yasa.model_copy(deep=True)
+            if "yasa" in seed_cfg.tools and "yasa" not in cfg.tools:
+                cfg.tools["yasa"] = dict(seed_cfg.tools["yasa"])
     if maven_settings is not None:
         cfg.maven.settings = str(maven_settings.resolve())
     if maven_mode is not None:
@@ -326,6 +356,23 @@ def init(
         if norm_mode not in MAVEN_MODES:
             _fail(f"invalid --maven-mode {maven_mode!r} (expected one of {', '.join(MAVEN_MODES)})")
         cfg.maven.mode = norm_mode
+    yasa_mode_choice: str | None = None
+    if yasa is True:
+        yasa_mode_choice = "on"
+    elif yasa is False:
+        yasa_mode_choice = "off"
+    elif yasa_install:
+        yasa_mode_choice = "on"
+    if yasa_mode_choice is not None or yasa_home is not None or yasa_install:
+        try:
+            apply_yasa_choice(
+                cfg,
+                mode=yasa_mode_choice,
+                home=yasa_home.expanduser().resolve() if yasa_home is not None else None,
+                auto_install=True if yasa_install else None,
+            )
+        except ValueError as exc:
+            _fail(str(exc))
 
     decompiler_cfg = dict(cfg.tools.get("decompiler", {}))
     if decompiler is not None:
@@ -371,6 +418,7 @@ def init(
     try:
         resolved_jdk = resolve_jdk(cfg)
         resolved_maven = resolve_maven(cfg)
+        resolved_yasa = resolve_yasa(cfg)
     except ValueError as exc:
         _fail(str(exc))
 
@@ -397,6 +445,9 @@ def init(
     archive_stats = None
     registered_artifacts = []
     decompile_note = ""
+    yasa_install_note: str | None = None
+    yasa_note = ""
+    yasa_warning = ""
     failed_incremental: Exception | None = None
     try:
         run_dir.mkdir(parents=True)
@@ -520,6 +571,41 @@ def init(
             units = generate_and_prefilter_units(
                 store, run_id, frozen, closure_depth=cfg.prefilter.closure_depth, src_root=run_dir / "src",
             )
+            if resolved_yasa.mode == "off":
+                yasa_note = "disabled (mode=off)"
+            elif resolved_yasa.mode == "on" or yasa_install:
+                try:
+                    updated_yasa, yasa_install_note = ensure_yasa_ready(
+                        cfg,
+                        allow_install=bool(yasa_install or yasa is True or resolved_yasa.auto_install),
+                        home_override=yasa_home.expanduser().resolve() if yasa_home is not None else None,
+                        on_progress=lambda msg: console.print(f"  [dim]{escape(msg)}[/dim]", soft_wrap=True),
+                    )
+                    if yasa_install_note and str(updated_yasa.home) != (cfg.yasa.home or ""):
+                        cfg.yasa.home = str(updated_yasa.home)
+                        save_config(cfg, run_dir / "corvus.yaml")
+                    yasa_adapter = YasaMcpAdapter.from_config(cfg)
+                    try:
+                        yasa_prep = yasa_adapter.prepare(RunContext(store, run_id, run_dir / "src", run_dir))
+                    finally:
+                        yasa_adapter.close()
+                    yasa_note = f"ready ({yasa_prep.files} files indexed)"
+                except Exception as exc:
+                    _fail(f"YASA-MCP preparation failed: {exc}")
+            else:
+                yasa_adapter = YasaMcpAdapter.from_config(cfg)
+                try:
+                    if yasa_adapter.doctor().available:
+                        try:
+                            yasa_prep = yasa_adapter.prepare(RunContext(store, run_id, run_dir / "src", run_dir))
+                            yasa_note = f"ready ({yasa_prep.files} files indexed)"
+                        except Exception as exc:
+                            yasa_warning = f"YASA auto-prepare failed (skipped): {exc}"
+                            yasa_note = "not ready (auto-prepare failed)"
+                    else:
+                        yasa_note = "not installed (run `corvus tools yasa install` to enable)"
+                finally:
+                    yasa_adapter.close()
             thin_repo_starters: list[str] = []
             if not is_archive and not registered_artifacts:
                 from .deps_fetcher import is_generic_framework_group
@@ -599,6 +685,12 @@ def init(
         )
     console.print(f"  index: {summary.symbols} symbols · {summary.edges} edges · {summary.targets} targets")
     console.print(f"  prefilter: {len(units)} units · {retained} retained · {len(units) - retained} excluded")
+    if yasa_install_note:
+        console.print(f"  yasa install: {escape(yasa_install_note)}", soft_wrap=True)
+    if yasa_note:
+        console.print(f"  yasa: {escape(yasa_note)}", soft_wrap=True)
+    if yasa_warning:
+        console.print(f"  [yellow]warning:[/yellow] {escape(yasa_warning)}", soft_wrap=True)
     if inherited is not None:
         console.print(f"  incremental: base {base_dir.name} · {_json(inherited)[:400]}", markup=False)
     console.print("next: corvus plan → corvus conventions --confirm-all → corvus run")
@@ -1658,7 +1750,8 @@ def tool(name_op: str = typer.Argument(..., metavar="NAME.OP"), args: Optional[l
          workspace: Optional[Path] = WorkspaceOpt):
     """Call a tool through the ToolBroker (same policy as agents; recorded as attempt_ref=human)."""
     with _open(workspace) as ws:
-        result = ws.broker().invoke(name_op, _parse_kv(args or []), attempt_ref="human")
+        with ws.broker() as broker:
+            result = broker.invoke(name_op, _parse_kv(args or []), attempt_ref="human")
         console.print(f"tool_call {result.tool_call_id} · policy {result.policy_decision}"
                       + (f" · {result.policy_reason}" if result.policy_reason else ""))
         if result.error:
@@ -1874,17 +1967,267 @@ def tools_mvn(
         console.print(dtab)
 
 
+def _optional_workspace_config(workspace: Path | None) -> tuple[Path | None, Path | None, CorvusConfig]:
+    """Resolve optional `(run_dir, cfg_path, cfg)` without failing when no workspace exists."""
+    if workspace is not None:
+        run_dir = resolve_run_dir(workspace)
+        cfg_path = run_dir / "corvus.yaml"
+        return run_dir, cfg_path, load_config(cfg_path)
+    cwd = Path.cwd()
+    if (cwd / "run.db").is_file() and (cwd / "corvus.yaml").is_file():
+        return cwd.resolve(), (cwd / "corvus.yaml").resolve(), load_config(cwd / "corvus.yaml")
+    if (cwd / "corvus.yaml").is_file():
+        return None, (cwd / "corvus.yaml").resolve(), load_config(cwd / "corvus.yaml")
+    if (DEFAULT_WORKSPACE / "current").is_file():
+        cur_name = (DEFAULT_WORKSPACE / "current").read_text(encoding="utf-8").strip()
+        cand = DEFAULT_WORKSPACE / cur_name
+        if (cand / "run.db").is_file() and (cand / "corvus.yaml").is_file():
+            run_dir = cand.resolve()
+            return run_dir, run_dir / "corvus.yaml", load_config(run_dir / "corvus.yaml")
+    return None, None, CorvusConfig()
+
+
+def _yasa_health(resolved):
+    from .tools.yasa_install import check_yasa_installation
+
+    default_bin = resolved.home / "yasamcp-cli" / ("yasamcp.exe" if os.name == "nt" else "yasamcp")
+    bin_override = (
+        resolved.bin
+        if resolved.source in ("cli", "config", "env", "PATH") and resolved.bin != str(default_bin)
+        else None
+    )
+    tools_override = resolved.tools_dir if resolved.tools_dir != resolved.home / "tools" else None
+    return check_yasa_installation(
+        resolved.home,
+        bin_override=bin_override,
+        tools_dir_override=tools_override,
+    )
+
+
+def _render_yasa_status(workspace: Path | None = None) -> None:
+    from .tools.yasa_install import REQUIRED_NATIVE_TOOLS
+    from .tools.yasa_mcp import yasa_cache_status
+
+    run_dir, _cfg_path, cfg = _optional_workspace_config(workspace)
+    try:
+        resolved = resolve_yasa(cfg)
+    except ValueError as exc:
+        _fail(str(exc))
+
+    health = _yasa_health(resolved)
+
+    table = Table("field", "value", title="corvus YASA-MCP")
+    table.columns[1].overflow = "fold"
+    table.add_row("source", escape(resolved.source))
+    table.add_row(
+        "mode",
+        f"{resolved.mode} (auto_install={resolved.auto_install}, include_decompiled={resolved.include_decompiled})",
+    )
+    table.add_row("home", escape(str(resolved.home)))
+    default_home = default_yasa_home()
+    if default_home.resolve() != resolved.home.resolve():
+        table.add_row("default_home", escape(str(default_home)))
+    table.add_row("binary", escape(str(health.bin_path) if health.bin_path else f"not found ({resolved.bin})"))
+    table.add_row("version", escape(health.version or "not detected"))
+    table.add_row(
+        "status",
+        "[green]✓ installed[/green]" if health.installed else f"[yellow]– not ready[/yellow] ({escape(health.detail)})",
+    )
+    engines_str = " · ".join(
+        f"{tool}:{'✓' if tool in health.present_tools else '✗'}" for tool in REQUIRED_NATIVE_TOOLS
+    )
+    table.add_row("engines", f"{engines_str} ({escape(str(health.tools_dir))})")
+
+    if run_dir is not None:
+        cache = yasa_cache_status(run_dir)
+        cache_state = "not prepared" if cache["status"] == "not_prepared" else str(cache["status"])
+        table.add_row("run", escape(f"{run_dir.name} ({run_dir})"))
+        table.add_row(
+            "run_cache",
+            escape(
+                f"{cache_state} · files_count={cache['files_count']} · decompiled_count={cache['decompiled_count']}"
+                + (f" · prepared_at={cache['prepared_at']}" if cache["prepared_at"] else "")
+                + (f" · {cache['detail']}" if cache["detail"] else "")
+            ),
+        )
+        table.add_row("cache_workspace", escape(str(cache["workspace"])))
+    console.print(table)
+
+    discovered = discover_local_yasa()
+    if discovered:
+        dtab = Table("name", "bin", title="discovered local YASA-MCP")
+        dtab.columns[1].overflow = "fold"
+        for name, path in discovered.items():
+            dtab.add_row(name, str(path))
+        console.print(dtab)
+    elif not health.installed:
+        console.print("[dim]tip: run `corvus tools yasa install` to install into .yasamcp/[/dim]")
+
+
+@yasa_app.callback(invoke_without_command=True)
+def tools_yasa_default(ctx: typer.Context, workspace: Optional[Path] = WorkspaceOpt):
+    """Inspect and manage YASA-MCP installation and run-local cache (defaults to `status`)."""
+    if ctx.invoked_subcommand is None:
+        _render_yasa_status(workspace)
+
+
+@yasa_app.command("status")
+def tools_yasa_status(workspace: Optional[Path] = WorkspaceOpt):
+    """Show YASA-MCP configuration, installation health, native engines, and run cache status."""
+    _render_yasa_status(workspace)
+
+
+@yasa_app.command("install")
+def tools_yasa_install(
+    home: Optional[Path] = typer.Option(None, "--home", help="Target install dir (default <project_root>/.yasamcp/)"),
+    force: bool = typer.Option(False, "--force", help="Reinstall even if already installed"),
+    script_url: Optional[str] = typer.Option(None, "--script-url", help="Override official install.sh URL"),
+    local_script: Optional[Path] = typer.Option(None, "--local-script", exists=True, dir_okay=False,
+                                                help="Execute a local install.sh script (offline/testing)"),
+):
+    """Install YASA-MCP into project hidden `.yasamcp/` directory (with `--skip-path`)."""
+    from .tools.yasa_install import REQUIRED_NATIVE_TOOLS, check_yasa_installation, install_yasa
+
+    try:
+        res = install_yasa(
+            home=home,
+            force=force,
+            skip_path=True,
+            script_url=script_url,
+            local_script=local_script,
+            on_progress=lambda msg: console.print(f"  [dim]{escape(msg)}[/dim]", soft_wrap=True),
+        )
+    except (RuntimeError, ValueError, FileNotFoundError, OSError) as exc:
+        _fail(str(exc))
+
+    health = check_yasa_installation(res.home)
+    verb = "already installed" if res.already_installed else "installed"
+    console.print(f"[green]✓[/green] YASA-MCP {verb} at {escape(str(res.home))}", soft_wrap=True)
+    console.print(f"  binary: {escape(str(res.bin_path))}", soft_wrap=True)
+    console.print(f"  version: {escape(res.version or 'unknown')}")
+    engines_str = " · ".join(
+        f"{tool}:{'✓' if tool in health.present_tools else '✗'}" for tool in REQUIRED_NATIVE_TOOLS
+    )
+    console.print(f"  engines: {engines_str} ({escape(str(res.tools_dir))})", soft_wrap=True)
+    console.print(f"  source: {res.source}")
+
+
+@yasa_app.command("prepare")
+def tools_yasa_prepare(
+    workspace: Optional[Path] = WorkspaceOpt,
+    force: bool = typer.Option(False, "--force", help="Force rebuild of <run_dir>/.yasa/ cache"),
+    auto_install: bool = typer.Option(False, "--auto-install", help="Install YASA-MCP into .yasamcp/ if missing"),
+):
+    """Build or refresh `<run_dir>/.yasa/` isolated cache (src + decompiled) for an existing workspace."""
+    from .tools import RunContext, YasaMcpAdapter, ensure_yasa_ready, yasa_cache_status
+
+    with _open(workspace) as ws:
+        cfg = ws.config
+        try:
+            current = resolve_yasa(cfg)
+        except ValueError as exc:
+            _fail(str(exc))
+
+        if current.mode == "off":
+            apply_yasa_choice(cfg, mode="auto")
+            save_config(cfg, ws.run_dir / "corvus.yaml")
+            console.print(
+                "  [yellow]note:[/yellow] corvus.yaml had yasa.mode=off; updated to mode=auto",
+                soft_wrap=True,
+            )
+
+        try:
+            updated_yasa, install_note = ensure_yasa_ready(
+                cfg,
+                allow_install=auto_install,
+                on_progress=lambda msg: console.print(f"  [dim]{escape(msg)}[/dim]", soft_wrap=True),
+            )
+            if install_note:
+                console.print(f"  [green]✓[/green] {escape(install_note)}", soft_wrap=True)
+                if str(updated_yasa.home) != (cfg.yasa.home or ""):
+                    cfg.yasa.home = str(updated_yasa.home)
+                    save_config(cfg, ws.run_dir / "corvus.yaml")
+            adapter = YasaMcpAdapter(updated_yasa)
+            try:
+                prep = adapter.prepare(RunContext(ws.store, ws.run_id, ws.src, ws.run_dir), force=force)
+            finally:
+                adapter.close()
+        except Exception as exc:
+            _fail(str(exc))
+
+        status = yasa_cache_status(ws.run_dir)
+        console.print(
+            f"[green]✓[/green] YASA cache ready for {ws.run_id}: "
+            f"{prep.files} files indexed ({status['decompiled_count']} decompiled)",
+            soft_wrap=True,
+        )
+        console.print(f"  detail: {escape(prep.detail)}")
+        console.print(f"  workspace: {escape(str(status['workspace']))}", soft_wrap=True)
+
+
+@yasa_app.command("config")
+def tools_yasa_config(
+    mode: Optional[str] = typer.Option(None, "--mode", help="Set YASA mode: auto | on | off"),
+    bin_path: Optional[str] = typer.Option(None, "--bin", help="Set explicit yasamcp binary path"),
+    home: Optional[Path] = typer.Option(None, "--home", help="Set YASA installation home directory"),
+    auto_install: Optional[bool] = typer.Option(
+        None, "--auto-install/--no-auto-install", help="Enable or disable YASA auto-install",
+    ),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Inspect or persist `yasa` settings in `corvus.yaml`."""
+    _run_dir, cfg_path, cfg = _optional_workspace_config(workspace)
+    dirty = any(v is not None for v in (mode, bin_path, home, auto_install))
+    if dirty:
+        if cfg_path is None:
+            _fail("no corvus.yaml found to save YASA config; pass --workspace or run `corvus init` first")
+        try:
+            apply_yasa_choice(
+                cfg,
+                mode=mode,
+                bin_path=bin_path,
+                home=home.expanduser().resolve() if home is not None else None,
+                auto_install=auto_install,
+            )
+        except ValueError as exc:
+            _fail(str(exc))
+        save_config(cfg, cfg_path)
+        console.print(f"[green]✓[/green] updated YASA config in {escape(str(cfg_path))}", soft_wrap=True)
+    _render_yasa_status(workspace)
+
+
+@yasa_app.command("uninstall")
+def tools_yasa_uninstall(
+    home: Optional[Path] = typer.Option(None, "--home", help="YASA installation directory to remove (default .yasamcp/)"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm removal without interactive prompt"),
+):
+    """Safely remove the `.yasamcp/` YASA-MCP installation directory."""
+    from .tools.yasa_install import uninstall_yasa
+
+    target = default_yasa_home(home).expanduser().resolve()
+    if not target.exists():
+        console.print(f"[dim]YASA-MCP is not installed at {escape(str(target))}[/dim]", soft_wrap=True)
+        return
+    if not yes:
+        if not typer.confirm(f"Remove YASA-MCP installation at {target}?", default=False):
+            console.print("cancelled")
+            return
+    try:
+        removed = uninstall_yasa(home=target)
+    except (ValueError, OSError) as exc:
+        _fail(str(exc))
+    if removed:
+        console.print(f"[green]✓[/green] removed YASA-MCP installation at {escape(str(target))}", soft_wrap=True)
+    else:
+        console.print(f"[dim]nothing removed at {escape(str(target))}[/dim]", soft_wrap=True)
+
+
 @tools_app.command("doctor")
 def tools_doctor(workspace: Optional[Path] = WorkspaceOpt):
-    """Check external tools (git, claude, codex, configured JDK, Maven, decompilers)."""
+    """Check external tools (git, claude, codex, configured JDK, Maven, decompilers, yasa-mcp)."""
     from .tools import DecompilerAdapter
-    cfg = CorvusConfig()
-    if workspace is not None:
-        cfg = load_config(resolve_run_dir(workspace) / "corvus.yaml")
-    elif (Path.cwd() / "corvus.yaml").is_file():
-        cfg = load_config(Path.cwd() / "corvus.yaml")
-    elif (DEFAULT_WORKSPACE / "current").is_file():
-        cfg = load_config(resolve_run_dir(DEFAULT_WORKSPACE) / "corvus.yaml")
+    from .tools.yasa_install import REQUIRED_NATIVE_TOOLS
+    _run_dir, _cfg_path, cfg = _optional_workspace_config(workspace)
     try:
         resolved = resolve_jdk(cfg)
         jdk_err = None
@@ -1898,6 +2241,13 @@ def tools_doctor(workspace: Optional[Path] = WorkspaceOpt):
     except ValueError as exc:
         resolved_mvn = None
         mvn_err = str(exc)
+
+    try:
+        resolved_yasa = resolve_yasa(cfg)
+        yasa_err = None
+    except ValueError as exc:
+        resolved_yasa = None
+        yasa_err = str(exc)
 
     decompiler = DecompilerAdapter.from_config(cfg).doctor() if jdk_err is None else None
 
@@ -1929,6 +2279,32 @@ def tools_doctor(workspace: Optional[Path] = WorkspaceOpt):
         table.add_row("maven", "✓" if mvn_exec else "– optional", escape(mvn_detail))
     if decompiler is not None:
         table.add_row("decompiler", "✓" if decompiler.available else "– optional", decompiler.detail)
+    if yasa_err is not None:
+        table.add_row("yasa-mcp", "✗ invalid", escape(yasa_err))
+    else:
+        assert resolved_yasa is not None
+        if resolved_yasa.mode == "off":
+            table.add_row(
+                "yasa-mcp",
+                "– disabled",
+                escape(f"mode=off · home={resolved_yasa.home} ({resolved_yasa.source})"),
+            )
+        else:
+            yhealth = _yasa_health(resolved_yasa)
+            if yhealth.installed and yhealth.bin_path is not None:
+                engines = f"{len(yhealth.present_tools)}/{len(REQUIRED_NATIVE_TOOLS)} ({', '.join(yhealth.present_tools)})"
+                yasa_detail = (
+                    f"{yhealth.bin_path}"
+                    + (f" · version {yhealth.version}" if yhealth.version else "")
+                    + f" · engines {engines} · home={yhealth.home} ({resolved_yasa.source})"
+                )
+                table.add_row("yasa-mcp", "✓", escape(yasa_detail))
+            else:
+                yasa_detail = (
+                    f"not installed ({yhealth.detail}); "
+                    "run 'corvus tools yasa install' to install into .yasamcp/"
+                )
+                table.add_row("yasa-mcp", "– optional", escape(yasa_detail))
     for name, required in (("git", True), ("claude", False), ("codex", False)):
         path = shutil.which(name)
         mark = "✓" if path else ("✗ required" if required else "– optional")

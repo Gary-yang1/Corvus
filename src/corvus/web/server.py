@@ -197,7 +197,7 @@ class _RunController:
         max_tool_seconds = float(per_attempt.get("max_tool_seconds", 300))
         broker = ToolBroker(
             RunContext(store, self.run_id, src_root, self.run_dir),
-            adapters=default_adapters(cfg, store=store),
+            adapters=default_adapters(cfg, store=store, run_dir=self.run_dir),
             max_calls=max_calls,
             max_tool_seconds=max_tool_seconds,
         )
@@ -259,7 +259,8 @@ class _RunController:
                 sched_check = self._build_scheduler(
                     store, cfg, adapter, challenge_adapter, enable_challenge=enable_challenge,
                 )
-                sched_check.check_gate(accept_plan=accept_plan)
+                with sched_check.broker:
+                    sched_check.check_gate(accept_plan=accept_plan)
 
             self._running = True
             self._status = "running"
@@ -281,9 +282,10 @@ class _RunController:
                         sched = self._build_scheduler(
                             w_store, w_cfg, adapter, challenge_adapter, enable_challenge=enable_challenge,
                         )
-                        if resume:
-                            sched.recover_stale_attempts()
-                        summary = sched.run(accept_plan=accept_plan)
+                        with sched.broker:
+                            if resume:
+                                sched.recover_stale_attempts()
+                            summary = sched.run(accept_plan=accept_plan)
                         summary_dict = summary.model_dump(mode="json") if hasattr(summary, "model_dump") else dict(summary.__dict__)
                     with self._lock:
                         self._running = False
