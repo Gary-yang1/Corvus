@@ -30,6 +30,7 @@ from .agents.prompts import (
 from .agents.schemas import ChallengeOutput, RankOutput
 from .config import CorvusConfig, load_config, resolve_yasa
 from .explore_events import ExploreEventRecorder
+from .goals import is_goal_skill_id
 from .mcp_broker import ToolBroker
 from .models import (
     AuditUnit,
@@ -154,6 +155,53 @@ def build_summary_challenge_prompt(
     return Prompt(system, "\n\n".join(p for p in parts if p))
 
 
+GOAL_DUAL_RING_CHALLENGE_GUIDE = (
+    "## 复合目标链路双环独立反证核查要求\n"
+    "本假设属于端到端复合目标链路（前置暴露/鉴权绕过 + 终端高危汇聚点），成立前提是**双环同时闭合**。"
+    "请仅基于快照源码与配置文件独立使用 `corvus-mcp` 检索以下任一环的真实反证；"
+    "**只要在任一环找到经 SHA-256 核验的源码/配置反证，即可直接裁定 `refuted`**：\n"
+    "- **环 A（入口鉴权覆盖与路由可达性反证）**：\n"
+    "  1. 目标入口实际上已被全局安全配置（`SecurityFilterChain` / `WebSecurityConfigurerAdapter` / Shiro / Sa-Token）、"
+    "上游 `Filter` / `HandlerInterceptor` / AOP 切面、或控制器类级/父类/方法级权限注解强制拦截，并非匿名可达；\n"
+    "  2. 假设所依赖的路径绕过变形在当前容器与框架路由语义下根本无法抵达目标控制器方法"
+    "（例如 Spring Security `StrictHttpFirewall` 默认拦截分号 `;`、Spring Boot `PathPatternParser` 或 "
+    "`useSuffixPatternMatch=false` 禁用静态后缀匹配、尾部斜杠匹配已关闭、或绕过放行的 HTTP Method 与控制器 "
+    "`@PostMapping`/`@GetMapping` 互斥导致 400/403/404/405）。\n"
+    "- **环 B（跨层参数净化与汇聚点阻断反证）**：\n"
+    "  传入终端高危汇聚点的关键参数并非外部可控输入（如编译期常量、硬编码枚举、只读服务端配置），"
+    "或在跨层传递中已被严格白名单、强类型转换（`Long` / `UUID` / `Enum`）、参数化绑定、"
+    "受限安全上下文（如 `SimpleEvaluationContext`）或严格反序列化类白名单有效净化。"
+)
+
+
+def build_effective_challenge_prompt(
+    skill: SkillSpec,
+    active_refs: list[str],
+    hyp: Any,
+    verified_evidences: list[EvidenceRecord],
+    *,
+    unit_skill_id: str | None = None,
+    yasa_enabled: bool = False,
+) -> Prompt:
+    """Build context-isolated challenge prompt, adding dual-ring counter-proof guidance for `goal-*` skills."""
+    base = build_challenge_prompt(
+        skill,
+        list(active_refs),
+        hyp,
+        verified_evidences,
+        yasa_enabled=yasa_enabled,
+    )
+    if not (is_goal_skill_id(skill.id) or (unit_skill_id and is_goal_skill_id(unit_skill_id))):
+        return base
+    marker = "## 输出契约（JSON Schema）"
+    if marker in base.user:
+        head, tail = base.user.split(marker, 1)
+        user = f"{head.rstrip()}\n\n{GOAL_DUAL_RING_CHALLENGE_GUIDE}\n\n{marker}{tail}"
+    else:
+        user = f"{base.user}\n\n{GOAL_DUAL_RING_CHALLENGE_GUIDE}"
+    return Prompt(base.system, user)
+
+
 def _verify_counter_evidences(
     store: BlackboardStore,
     run_id: str,
@@ -166,7 +214,26 @@ def _verify_counter_evidences(
     """Verify counter-evidences against disk/index before acquiring a SQLite write transaction."""
     in_scope = {f.path for f in store.list_files() if f.in_scope} or None
     has_source_items = unit_id is not None and any(str(item.kind) != "tool" for item in out.evidence)
-    rel_ctx = build_relevance_context(store, unit_id) if has_source_items else None
+    extra_syms: list[str] = []
+    if has_source_items and unit_id is not None:
+        unit_obj = store.get_unit(unit_id)
+        if is_goal_skill_id(unit_obj.skill_id):
+            dep_paths = {p.replace("\\", "/").lstrip("./") for p in unit_obj.dep_files if p}
+            sf_ev_ids = [
+                eid
+                for sf in store.list_shared_facts(skill_id=unit_obj.skill_id)
+                if sf.status == "valid"
+                for eid in sf.evidence_ids
+            ]
+            if sf_ev_ids:
+                for aev in store.list_evidence(sf_ev_ids):
+                    if aev.status != "rejected" and aev.path:
+                        dep_paths.add(aev.path.replace("\\", "/").lstrip("./"))
+            if dep_paths:
+                for sym in store.list_symbols("class"):
+                    if sym.path and sym.path.replace("\\", "/").lstrip("./") in dep_paths:
+                        extra_syms.append(sym.id)
+    rel_ctx = build_relevance_context(store, unit_id, extra_symbols=extra_syms) if has_source_items else None
     verified: list[tuple[str, VerifiedEvidence]] = []
     for item in out.evidence:
         if item.kind in ("code", "config") and src_root is None:
@@ -249,11 +316,12 @@ def run_challenge_for_hypothesis(
     verified_evs = [ev for ev in store.list_evidence(linked_ids) if ev.status == "verified"]
 
     eff_run_dir = _resolve_run_dir(store, broker)
-    prompt = build_challenge_prompt(
+    prompt = build_effective_challenge_prompt(
         skill,
         list(active_refs),
         hyp,
         verified_evs,
+        unit_skill_id=unit.skill_id,
         yasa_enabled=_yasa_enabled_for_run(eff_run_dir, config),
     )
     eff_model = model or getattr(adapter, "name", "")

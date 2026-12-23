@@ -35,6 +35,14 @@ def _default_output(request: AgentRequest) -> dict:
             "coverage_notes": [],
             "evidence": [],
         }
+    if role == "auth_recon":
+        return {
+            "routing_semantics": {},
+            "bypass_primitives": [],
+            "entry_verdicts": [],
+            "notes": [],
+            "evidence": [],
+        }
     if role == "rank":
         return {"score": 1, "reason": "mock: default suspicion"}
     if role == "summarize":

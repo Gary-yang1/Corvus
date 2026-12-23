@@ -1276,6 +1276,44 @@ def _prefilter_config_skill(
 
 # ---------------------------------------------------------------- public API
 
+def compute_sink_skill_units(
+    store: BlackboardStore,
+    skill: SkillSpec,
+    *,
+    closure_depth: int = 12,
+    src_root: Path | None = None,
+    discovery_rules: DiscoveryRules | None = None,
+    max_fallback_units: int = 50,
+) -> list[AuditUnit]:
+    """Compute sink-mode prefilter units without writing to `units` or `explore_events`."""
+    if str(skill.unit_mode) != str(UnitMode.sink):
+        raise ValueError(
+            f"compute_sink_skill_units requires unit_mode='sink', got {skill.id!r} ({skill.unit_mode})"
+        )
+    if src_root is None and getattr(store, "db_path", None):
+        candidate = store.db_path.parent / "src"
+        if candidate.is_dir():
+            src_root = candidate
+    if discovery_rules is None and getattr(store, "db_path", None):
+        discovery_rules = load_discovery_rules(store.db_path.parent)
+
+    symbols_by_id = {s.id: s for s in store.list_symbols()}
+    _, bwd_calls = _build_adj(store.list_edges(), _CALL_EDGES)
+    target_details = _load_target_details(store)
+    units, _ = _prefilter_sink_skill(
+        store,
+        skill,
+        closure_depth,
+        symbols_by_id,
+        bwd_calls,
+        target_details,
+        src_root=src_root,
+        discovery_rules=discovery_rules,
+        max_fallback_units=max_fallback_units,
+    )
+    return units
+
+
 def generate_and_prefilter_units(
     store: BlackboardStore,
     run_id: str,

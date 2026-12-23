@@ -11,6 +11,7 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
+from ..goals import is_goal_skill_id
 from ..models import EvidenceRecord, SkillSpec
 from ..skills import parse_skill_file
 from ..store import BlackboardStore
@@ -23,12 +24,23 @@ MODE_LABEL = {
     "sink": "逆向汇聚点驱动 (Bottom-Up: Sink ← Source)",
     "config": "全局切面与配置核查 (Global / Config)",
 }
+GOAL_MODE_LABEL = "目标驱动双向会师 (Goal Chain: Auth/Bypass → Entry → Taint → Sink)"
+GOAL_CHAIN_LABEL = {
+    "direct_unauth": "直达未授权",
+    "bypass_join": "鉴权绕过拼接",
+    "unknown_exposure": "待核验暴露面",
+    "unverified_exposure": "待核验暴露面",
+    "any_exposure": "任意暴露面",
+    "excluded_authenticated_entry": "强鉴权排除",
+}
 ROLE_TITLE = {
-    "recon": "侦察与技术栈挂载", "ranker": "小模型可疑度预排序", "summarize": "热点方法自底向上摘要",
-    "analyze": "单元必答步骤取证", "followup": "跨文件 / 外部实现定向补证", "challenge": "跨模型无上下文盲审对抗",
+    "recon": "侦察与技术栈挂载", "recon_audit": "索引覆盖率对账与盲区补漏",
+    "auth_recon": "目标入口鉴权面与路由语义侦察", "ranker": "小模型可疑度预排序",
+    "summarize": "热点方法自底向上摘要", "analyze": "单元必答步骤取证",
+    "followup": "跨文件 / 外部实现定向补证", "challenge": "跨模型无上下文盲审对抗",
     "verify": "授权环境动态验证",
 }
-ROLE_TASK = {"ranker": "rank"}            # agent role -> task type where they differ
+ROLE_TASK = {"ranker": "rank", "recon_audit": "recon", "auth_recon": "recon"}            # agent role -> task type where they differ
 STAGE_TITLE = {
     "prefilter": "冻结只读快照、解析 SKILL.md 与确定性预筛", "recon": "Recon Agent 侦察约定与挂载 references",
     "rank": "Ranker Agent 预排序", "summarize": "Summarize Agent 生成共享方法摘要",
@@ -52,10 +64,12 @@ def _skills(store: BlackboardStore, run_id: str, active_refs: set[str]) -> list[
         if spec.sha256 != lock["sha256"]:
             raise ValueError(f"skill snapshot {skill_id} does not match skills_lock sha256")
         refs = [r for rel, r in spec.references.items() if rel in active_refs]
+        mode_label = GOAL_MODE_LABEL if is_goal_skill_id(spec.id) else MODE_LABEL[spec.unit_mode]
         out.append((spec, {
             "id": spec.id, "version": spec.version, "spec": f"{spec.id}@{spec.version}", "title": spec.title,
-            "short": f"{spec.title} ({spec.unit_mode})", "unit_mode": spec.unit_mode,
-            "mode_label": MODE_LABEL[spec.unit_mode], "skill_path": lock["skill_path"],
+            "short": f"{spec.title} ({'goal' if is_goal_skill_id(spec.id) else spec.unit_mode})",
+            "unit_mode": spec.unit_mode,
+            "mode_label": mode_label, "skill_path": lock["skill_path"],
             "active_refs": [r.path for r in refs],
             "columns": [{"index": f"{i + 1:02d}", "title": c.title, "sub": c.sub}
                         for i, c in enumerate(spec.graph_columns)],
@@ -97,6 +111,50 @@ def _summary_facts(facts: list[dict], flows: list[dict]) -> dict:
         "taint_or_param": flow_text or ", ".join(merged.get("taint_or_param", []) + merged.get("control_param", [])),
         "conditions": ", ".join(merged.get("conditions", [])),
     }
+
+
+def _resolve_control_symbol(control_ref: str, db_symbols: dict[str, Any]) -> str:
+    raw = (control_ref or "").strip()
+    if not raw:
+        return ""
+    if raw in db_symbols:
+        return raw
+    with_java = raw if raw.startswith("java:") else f"java:{raw}"
+    if with_java in db_symbols:
+        return with_java
+    method_prefix = with_java.split("(", 1)[0]
+    for sid in db_symbols:
+        if sid.split("(", 1)[0] == method_prefix:
+            return sid
+    owner = with_java.partition("#")[0]
+    if owner in db_symbols:
+        return owner
+    return raw
+
+
+def _goal_unit_badge_and_control(unit, db_symbols: dict[str, Any]) -> tuple[str, str, str]:
+    """Return `(chain_label, formatted_reason, bypass_control_symbol_id)` for a `goal-*` unit."""
+    ck = str(unit.prefilter.get("chain_kind") or "")
+    label = GOAL_CHAIN_LABEL.get(ck, "")
+    matched = unit.prefilter.get("matched_bypasses") or []
+    bypass_sym = ""
+    badge_text = label
+    if ck == "bypass_join" and isinstance(matched, list) and matched:
+        bp0 = matched[0] if isinstance(matched[0], dict) else {}
+        ctrl_raw = str(bp0.get("control_symbol_or_path") or "")
+        bypass_sym = _resolve_control_symbol(ctrl_raw, db_symbols)
+        bp_id = str(bp0.get("bypass_id") or "")
+        mech = str(bp0.get("mechanism") or "")
+        short_ctrl = symbol_label(bypass_sym or ctrl_raw)
+        detail = ":".join(p for p in (bp_id, mech) if p)
+        if short_ctrl:
+            detail = f"{detail}@{short_ctrl}" if detail else short_ctrl
+        if detail:
+            badge_text = f"{label} · {detail}" if label else detail
+    reason = unit.reason or ""
+    if badge_text and not reason.startswith(f"[{label}"):
+        reason = f"[{badge_text}] {reason}".strip()
+    return label, reason, bypass_sym
 
 
 def _unit_path(store: BlackboardStore, run_id: str, start: str, mode: str, task_ids: set[str],
@@ -182,12 +240,27 @@ def build_view_model(store: BlackboardStore, run_id: str, mode: str = "offline")
     for unit in store.list_units():
         spec = skill_by_id.get(unit.skill_id)
         target = targets[unit.target_id]
+        is_goal = is_goal_skill_id(unit.skill_id)
         entry_kind = "table" if unit.unit_mode == "sink" else "entry"
         entry_key = sym(unit.skill_id, target.symbol_id, entry_kind)
+        unit_reason = unit.reason
+        entry_display = symbol_label(target.symbol_id)
+        chain_label = ""
+        bypass_ctrl_sym = ""
+        if is_goal:
+            chain_label, unit_reason, bypass_ctrl_sym = _goal_unit_badge_and_control(unit, db_symbols)
+            cand_entry = str(unit.prefilter.get("entry_symbol") or "")
+            if cand_entry and cand_entry != target.symbol_id:
+                entry_display = f"{symbol_label(cand_entry)} → {symbol_label(target.symbol_id)}"
+            if chain_label:
+                entry_display = f"[{chain_label}] {entry_display}"
         base = {"id": unit.id, "skill": unit.skill_id, "unit_mode": unit.unit_mode,
-                "entry": symbol_label(target.symbol_id), "entry_symbol": entry_key, "reason": unit.reason,
+                "entry": entry_display, "entry_symbol": entry_key, "reason": unit_reason,
                 "state": "excluded" if unit.status == "not_applicable" else unit.status,
                 "conclusion": unit.conclusion}
+        if is_goal:
+            base["chain_kind"] = str(unit.prefilter.get("chain_kind") or "")
+            base["chain_badge"] = chain_label
         unit_hyps = hyps_by_unit.get(unit.id, [])
         if not unit_hyps:
             units_view.append(base)
@@ -198,7 +271,18 @@ def build_view_model(store: BlackboardStore, run_id: str, mode: str = "offline")
         used_summaries = {sid for a in answers.values() for sid in a.summary_ids} | {
             u.summary_id for u in uses if u.unit_id == unit.id}
         producer_tasks = {producer_of[sid].split("#")[0] for sid in used_summaries if producer_of.get(sid)}
-        trail = _unit_path(store, run_id, target.symbol_id, unit.unit_mode, tasks_by_unit[unit.id] | producer_tasks)
+        if is_goal:
+            pf_chain = [str(s) for s in (unit.prefilter.get("chain") or []) if isinstance(s, str) and s]
+            if not pf_chain or pf_chain[-1] != target.symbol_id:
+                pf_chain = [*pf_chain, target.symbol_id]
+            if bypass_ctrl_sym and bypass_ctrl_sym not in pf_chain:
+                pf_chain = [bypass_ctrl_sym, *pf_chain]
+            if len(pf_chain) >= 2:
+                trail = [(pf_chain[i], pf_chain[i + 1]) for i in range(len(pf_chain) - 1)]
+            else:
+                trail = _unit_path(store, run_id, target.symbol_id, unit.unit_mode, tasks_by_unit[unit.id] | producer_tasks)
+        else:
+            trail = _unit_path(store, run_id, target.symbol_id, unit.unit_mode, tasks_by_unit[unit.id] | producer_tasks)
         for idx, hyp in enumerate(unit_hyps):
             stance = {l.evidence_id: l.stance for l in store.list_hyp_evidence(hyp.id)}
             ev_ids = list(stance)
@@ -215,12 +299,16 @@ def build_view_model(store: BlackboardStore, run_id: str, mode: str = "offline")
                 order.append(target.symbol_id)
             keys = {}
             for pos, s_id in enumerate(order):
-                if s_id == target.symbol_id:
+                if is_goal and bypass_ctrl_sym and s_id == bypass_ctrl_sym:
+                    keys[s_id] = sym(unit.skill_id, s_id, "entry", {"note": chain_label or "鉴权绕过面"})
+                elif s_id == target.symbol_id:
                     keys[s_id] = entry_key
                 elif s_id.startswith(("table:", "dep:")) or (unit.unit_mode != "entry" and pos == len(order) - 1):
                     keys[s_id] = sym(unit.skill_id, s_id, "table")
                 elif s_id.startswith("gap:"):
                     keys[s_id] = sym(unit.skill_id, s_id, "unknown", {"note": "不在本次快照中"})
+                elif is_goal and bypass_ctrl_sym and pos == 1:
+                    keys[s_id] = sym(unit.skill_id, s_id, "mapper")
                 elif s_id.startswith("mybatis:") or pos >= 2:
                     keys[s_id] = sym(unit.skill_id, s_id, "statement")
                 elif pos == 0:
@@ -257,9 +345,10 @@ def build_view_model(store: BlackboardStore, run_id: str, mode: str = "offline")
                 })
             used = sorted({sid for a in answers.values() for sid in a.summary_ids}
                           | {u.summary_id for u in uses if u.unit_id == unit.id or u.hyp_id == hyp.id})
+            hyp_title = f"[{chain_label}] {hyp.claim}" if (is_goal and chain_label) else hyp.claim
             units_view.append({
                 **base, "id": unit.id if idx == 0 else f"{unit.id}#{idx + 1}",
-                "case_id": hyp.id, "title": hyp.claim, "score": hyp.score, "stale": hyp.status == "stale",
+                "case_id": hyp.id, "title": hyp_title, "score": hyp.score, "stale": hyp.status == "stale",
                 "hyp_status": hyp.status, "summaries": used,
                 "challenge": {
                     "agent": f"Challenge Agent ({ch[-1].model or 'n/a'} · 无上下文盲审)", "verdict": ch[-1].verdict,
@@ -304,8 +393,9 @@ def build_view_model(store: BlackboardStore, run_id: str, mode: str = "offline")
     agents, plan_rows = [], []
     for role in roles:
         ttype = ROLE_TASK.get(role, role)
-        model = (agents_cfg.get(role) or {}).get("model") or next(
-            (a.model for a in attempts if a.agent_role == role and a.model), "")
+        model = (agents_cfg.get(role) or {}).get("model") or (
+            (agents_cfg.get("recon") or {}).get("model") if role in ("recon_audit", "auth_recon") else ""
+        ) or next((a.model for a in attempts if a.agent_role == role and a.model), "")
         role_tasks = tasks_by_type.get(ttype, [])
         agents.append({"role": role, "name": role.capitalize() + " Agent", "title": ROLE_TITLE.get(role, role),
                        "model": model, "isolation": "", "tokens_actual": tokens_by_role[role],
@@ -317,7 +407,7 @@ def build_view_model(store: BlackboardStore, run_id: str, mode: str = "offline")
                           "p50_k": sum(c.get("p50", 0) for c in costs), "p90_k": sum(c.get("p90", 0) for c in costs),
                           "actual_k": round(tokens_by_role[role] / 1000), "unit_price_per_m": 0})
 
-    stage_of_role = {"ranker": "rank"}
+    stage_of_role = {"ranker": "rank", "recon_audit": "recon", "auth_recon": "recon"}
     task_stage = {t.id: TASK_STAGE[t.type] for t in tasks}
     timeline = []
     for step, stage in enumerate(stages):

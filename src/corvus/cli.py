@@ -52,11 +52,13 @@ DEFAULT_WORKSPACE = Path(".corvus")
 app = typer.Typer(help="corvus — evidence-checked multi-agent Java security audit", no_args_is_help=True,
                   add_completion=False)
 skills_app = typer.Typer(help="Audit skills (skills/*/SKILL.md)", no_args_is_help=True)
+goals_app = typer.Typer(help="Goal-driven composite audit chains (e.g. unauth-rce)", no_args_is_help=True)
 targets_app = typer.Typer(help="Indexed and custom audit targets (entry / sink / config)", no_args_is_help=True)
 tools_app = typer.Typer(help="External tool health", no_args_is_help=True)
 yasa_app = typer.Typer(help="YASA-MCP codegraph & call-graph assistant (installed in project .yasamcp/)",
                        add_completion=False)
 app.add_typer(skills_app, name="skills")
+app.add_typer(goals_app, name="goals")
 app.add_typer(targets_app, name="targets")
 app.add_typer(tools_app, name="tools")
 tools_app.add_typer(yasa_app, name="yasa")
@@ -172,6 +174,27 @@ def _json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2, default=str)
 
 
+def _print_goal_funnel(funnel: dict[str, Any] | None) -> None:
+    if not funnel:
+        return
+    impacts = ", ".join(funnel.get("impact_skills") or [])
+    console.print(
+        f"  goal funnel [{funnel.get('goal_id', '-')} · "
+        f"exposure={funnel.get('entry_exposure', '-')} · "
+        f"impacts={impacts}]: "
+        f"sinks {funnel.get('total_sink_targets', 0)} → "
+        f"reachable {funnel.get('reachable_sink_candidates', 0)} · "
+        f"entries {funnel.get('distinct_candidate_entries', 0)} → "
+        f"direct_unauth={funnel.get('retained_direct_units', 0)} · "
+        f"bypass_join={funnel.get('retained_bypass_units', 0)} · "
+        f"pending_verify={funnel.get('retained_unknown_units', 0)} · "
+        f"pruned_auth={funnel.get('pruned_authenticated_units', 0)} · "
+        f"route_blocked={funnel.get('pruned_route_incompatible_joins', 0)}",
+        markup=False,
+        soft_wrap=True,
+    )
+
+
 # ---------------------------------------------------------------- skills
 
 _SKILLS_HELP = (
@@ -234,6 +257,86 @@ def skills_show(skill_id: str, custom_dir: Optional[Path] = typer.Option(None)):
     console.print("references: " + (", ".join(s.references) or "-"))
 
 
+# ---------------------------------------------------------------- goals
+
+@goals_app.command("list")
+def goals_list():
+    """List all built-in Goal-Driven Chain Mode presets."""
+    from .goals import list_builtin_goals
+
+    table = Table(
+        "ID",
+        "Severity",
+        "Default Exposure",
+        "Impact Skills",
+        "Title",
+        title="corvus goals",
+    )
+    for preset in list_builtin_goals():
+        table.add_row(
+            preset.id,
+            preset.severity_default,
+            preset.default_exposure,
+            ", ".join(preset.impact_skills),
+            preset.title,
+        )
+    console.print(table)
+
+
+@goals_app.command("show")
+def goals_show(
+    goal_id: str = typer.Argument(..., help="Built-in goal preset ID (e.g. unauth-rce, unauth-sqli)"),
+    exposure: Optional[str] = typer.Option(
+        None, "--exposure", help="Preview with overridden entry exposure (unauthenticated_or_bypass | public_only | any)"
+    ),
+    impact: Optional[list[str]] = typer.Option(
+        None, "--impact", help="Preview with overridden underlying sink skills (comma-separated or repeatable)"
+    ),
+    custom_dir: Optional[Path] = typer.Option(None, help="Extra custom SKILL.md directory"),
+):
+    """Show goal preset details, 4-column chain graph layout, 5 required steps, and merged references."""
+    from .goals import build_goal_skill_spec, resolve_goal
+
+    all_skills = _skills_source(str(custom_dir) if custom_dir else None)
+    try:
+        resolved = resolve_goal(
+            available_skills=all_skills,
+            override_goal=goal_id,
+            override_exposure=exposure,
+            override_impact_skills=impact,
+        )
+        assert resolved is not None
+        spec = build_goal_skill_spec(resolved, all_skills)
+    except ValueError as exc:
+        _fail(str(exc))
+
+    console.print(
+        f"[bold]{escape(resolved.id)}[/bold] ({escape(spec.id)}@{escape(spec.version)}) · "
+        f"{escape(resolved.title)} · severity={resolved.severity_default} · "
+        f"exposure={resolved.entry_exposure} · allow_bypass_join={resolved.allow_bypass_join}",
+        soft_wrap=True,
+    )
+    console.print(f"description: {escape(resolved.description)}", soft_wrap=True)
+    console.print(
+        f"impact skills ({len(resolved.impact_skills)}): {', '.join(resolved.impact_skills)} · "
+        f"auth reference skill: {resolved.auth_skill}",
+        soft_wrap=True,
+    )
+
+    col_table = Table("col", "title", "subtitle", title="4-column chain layout")
+    for idx, col in enumerate(spec.graph_columns, 1):
+        col_table.add_row(f"{idx:02d}", col.title, col.sub)
+    console.print(col_table)
+
+    step_table = Table("step", "title", "ask", "accepts", title="5 required steps")
+    for st in spec.required_steps:
+        step_table.add_row(st.id, st.title, st.ask, ", ".join(st.accepts))
+    console.print(step_table)
+
+    console.print(f"[green]确认条件[/green] {escape(spec.confirm_when)}\n[yellow]排除条件[/yellow] {escape(spec.dismiss_when)}")
+    console.print(f"references ({len(spec.references)}): " + (", ".join(spec.references) or "-"), soft_wrap=True)
+
+
 # ---------------------------------------------------------------- init
 
 @app.command()
@@ -242,6 +345,18 @@ def init(
                                 help="Source repository directory or standalone .jar/.war archive to audit"),
     commit: Optional[str] = typer.Option(None, help="Git ref to archive (git work trees only)"),
     skills: Optional[list[str]] = typer.Option(None, "--skills", help=_SKILLS_HELP),
+    goal: Optional[str] = typer.Option(
+        None, "--goal", help="Enable Goal-Driven Chain Mode (e.g. unauth-rce, unauth-sqli, unauth-ssrf, unauth-file)"
+    ),
+    goal_exposure: Optional[str] = typer.Option(
+        None, "--goal-exposure", help="Override goal entry exposure: unauthenticated_or_bypass | public_only | any"
+    ),
+    goal_impact: Optional[list[str]] = typer.Option(
+        None, "--goal-impact", help="Override or define underlying sink skills (comma-separated or repeatable)"
+    ),
+    no_bypass_join: bool = typer.Option(
+        False, "--no-bypass-join", help="Disable joining global auth-bypass primitives with protected entries"
+    ),
     artifacts: Optional[list[Path]] = typer.Option(None, "--artifact", "-a", exists=True, dir_okay=False,
                                                    help="JAR/WAR artifact to freeze (repo mode: first=app, rest=dependency; archive mode: all=dependency)"),
     decompiler: Optional[Path] = typer.Option(None, "--decompiler", exists=True, dir_okay=False,
@@ -280,6 +395,8 @@ def init(
     from .artifacts import (ARCHIVE_SUFFIXES, _class_path, _class_roots, freeze_archive_snapshot,
                             frozen_artifact_path, register_artifact)
     from .discovery import apply_user_targets
+    from .goal_composer import compose_goal_chain_units
+    from .goals import apply_goal_choice, build_goal_skill_spec, is_goal_skill_id, resolve_goal
     from .indexer.query import build_index
     from .prefilter import generate_and_prefilter_units
     from .snapshot import freeze_skills_snapshot, freeze_source_snapshot
@@ -318,8 +435,13 @@ def init(
         base_dir = resolve_run_dir(ws) if base == "latest" else resolve_run_dir(Path(base))
     run_dir = _next_run_dir(ws)
     run_id = run_dir.name
+    all_available_skills = _skills_source(str(custom_dir) if custom_dir else None)
     try:
-        selected = list(_skills_source(str(custom_dir) if custom_dir else None, enabled=skills or None).values())
+        selected = (
+            list(_skills_source(str(custom_dir) if custom_dir else None, enabled=skills).values())
+            if skills
+            else list(all_available_skills.values())
+        )
     except (KeyError, ValueError) as exc:
         _fail(str(exc))
 
@@ -332,6 +454,8 @@ def init(
         seed_cfg = load_config(seed_cfg_path)
         if seed_cfg.targets.include:
             cfg.targets.include = list(seed_cfg.targets.include)
+        if seed_cfg.goal.id:
+            cfg.goal = seed_cfg.goal.model_copy(deep=True)
         if jdk is None and (seed_cfg.jdk.home or seed_cfg.jdk.active or seed_cfg.jdk.version or seed_cfg.jdk.profiles):
             cfg.jdk = seed_cfg.jdk.model_copy(deep=True)
         if (
@@ -349,6 +473,30 @@ def init(
             cfg.yasa = seed_cfg.yasa.model_copy(deep=True)
             if "yasa" in seed_cfg.tools and "yasa" not in cfg.tools:
                 cfg.tools["yasa"] = dict(seed_cfg.tools["yasa"])
+
+    if (goal_exposure is not None or goal_impact is not None or no_bypass_join) and not (goal or cfg.goal.id):
+        _fail("--goal-exposure, --goal-impact, and --no-bypass-join require --goal <goal_id>")
+
+    resolved_goal = None
+    if goal is not None or cfg.goal.id:
+        try:
+            apply_goal_choice(
+                cfg,
+                goal_id=goal,
+                entry_exposure=goal_exposure,
+                impact_skills=goal_impact,
+                allow_bypass_join=False if no_bypass_join else None,
+            )
+            resolved_goal = resolve_goal(cfg, available_skills=all_available_skills)
+            assert resolved_goal is not None
+            goal_spec = build_goal_skill_spec(resolved_goal, all_available_skills)
+        except ValueError as exc:
+            _fail(str(exc))
+        if skills:
+            selected = [goal_spec, *[s for s in selected if s.id != goal_spec.id]]
+        else:
+            selected = [goal_spec]
+        cfg.skills.enabled = [f"{s.id}@{s.version}" for s in selected]
     if maven_settings is not None:
         cfg.maven.settings = str(maven_settings.resolve())
     if maven_mode is not None:
@@ -568,9 +716,35 @@ def init(
             summary = build_index(store, run_id, run_dir / "src", run_dir=run_dir)
             if cfg.targets.include:
                 apply_user_targets(store, cfg.targets.include, {s.id: s for s in frozen})
-            units = generate_and_prefilter_units(
-                store, run_id, frozen, closure_depth=cfg.prefilter.closure_depth, src_root=run_dir / "src",
-            )
+            init_goal_funnel: dict[str, Any] | None = None
+            if resolved_goal is not None:
+                frozen_by_id = {s.id: s for s in frozen}
+                frozen_goal_spec = frozen_by_id[resolved_goal.skill_id]
+                impact_specs = {sid: all_available_skills[sid] for sid in resolved_goal.impact_skills}
+                goal_units, funnel_stats = compose_goal_chain_units(
+                    store,
+                    run_id,
+                    resolved_goal,
+                    frozen_goal_spec,
+                    impact_specs,
+                    closure_depth=cfg.prefilter.closure_depth,
+                    src_root=run_dir / "src",
+                    run_dir=run_dir,
+                )
+                init_goal_funnel = funnel_stats.to_dict()
+                regular_frozen = [s for s in frozen if not is_goal_skill_id(s.id)]
+                reg_units = (
+                    generate_and_prefilter_units(
+                        store, run_id, regular_frozen, closure_depth=cfg.prefilter.closure_depth, src_root=run_dir / "src",
+                    )
+                    if regular_frozen
+                    else []
+                )
+                units = [*goal_units, *reg_units]
+            else:
+                units = generate_and_prefilter_units(
+                    store, run_id, frozen, closure_depth=cfg.prefilter.closure_depth, src_root=run_dir / "src",
+                )
             if resolved_yasa.mode == "off":
                 yasa_note = "disabled (mode=off)"
             elif resolved_yasa.mode == "on" or yasa_install:
@@ -685,6 +859,15 @@ def init(
         )
     console.print(f"  index: {summary.symbols} symbols · {summary.edges} edges · {summary.targets} targets")
     console.print(f"  prefilter: {len(units)} units · {retained} retained · {len(units) - retained} excluded")
+    if resolved_goal is not None:
+        console.print(
+            f"  goal: {escape(resolved_goal.id)} ({escape(resolved_goal.skill_id)}) · "
+            f"exposure={resolved_goal.entry_exposure} · "
+            f"allow_bypass_join={resolved_goal.allow_bypass_join} · "
+            f"impacts={', '.join(resolved_goal.impact_skills)}",
+            soft_wrap=True,
+        )
+        _print_goal_funnel(init_goal_funnel)
     if yasa_install_note:
         console.print(f"  yasa install: {escape(yasa_install_note)}", soft_wrap=True)
     if yasa_note:
@@ -693,7 +876,10 @@ def init(
         console.print(f"  [yellow]warning:[/yellow] {escape(yasa_warning)}", soft_wrap=True)
     if inherited is not None:
         console.print(f"  incremental: base {base_dir.name} · {_json(inherited)[:400]}", markup=False)
-    console.print("next: corvus plan → corvus conventions --confirm-all → corvus run")
+    if resolved_goal is not None:
+        console.print("next: corvus recon → corvus plan → corvus run")
+    else:
+        console.print("next: corvus plan → corvus conventions --confirm-all → corvus run")
 
 
 def _frozen_skills(lock: dict):
@@ -730,6 +916,8 @@ def plan(
         estimate = build_plan(ws.store, ws.run_id, cfg, list(chosen.values()),
                               hot_threshold=cfg.summaries.hot_threshold)
         console.print(format_plan_table(estimate), markup=False, highlight=False)
+        from .goal_composer import load_goal_funnel
+        _print_goal_funnel(load_goal_funnel(ws.run_dir))
 
 
 @app.command()
@@ -1022,6 +1210,12 @@ def recon(
                 console.print(f"  extra targets added: {len(summary.added_extra_targets)}")
             if summary.rejected_rules:
                 console.print(f"  [yellow]guardrail rejected {len(summary.rejected_rules)} rule(s)[/yellow]")
+            if summary.goal_id or summary.goal_funnel:
+                console.print(
+                    f"  goal phase4: goal={escape(summary.goal_id or '-')} · "
+                    f"auth_recon={'yes' if summary.auth_recon_executed else 'no'}"
+                )
+                _print_goal_funnel(summary.goal_funnel)
         _print_conventions(ws)
 
 
@@ -1532,6 +1726,7 @@ def status(workspace: Optional[Path] = WorkspaceOpt):
 
 
 def _print_status(ws: Workspace) -> None:
+    from .goal_composer import load_goal_funnel
     from .review import get_review_queue, sync_findings
     store, run = ws.store, ws.store.get_run(ws.run_id)
     all_units = store.list_units()
@@ -1559,6 +1754,7 @@ def _print_status(ws: Workspace) -> None:
         ])
         table.add_row(*row)
     console.print(table)
+    _print_goal_funnel(load_goal_funnel(ws.run_dir))
     queue = get_review_queue(store, ws.run_id)
     findings = sync_findings(store, ws.run_id) if store.list_reviews() else []
     coverage = len(done) / len(applicable) if applicable else 1.0
@@ -1707,6 +1903,21 @@ def graph(workspace: Optional[Path] = WorkspaceOpt):
     with _open(workspace) as ws:
         out = ws.reports_dir / f"graph-r{ws.store.current_revision():04d}.html"
         path = export_graph_html(ws.store, ws.run_id, out)
+        console.print(f"[green]✓[/green] graph written: {path}", soft_wrap=True)
+
+
+@app.command("export-html")
+def export_html_cmd(
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Optional output HTML path"),
+    workspace: Optional[Path] = WorkspaceOpt,
+):
+    """Export the offline single-file 4-view HTML workbench (alias for `corvus graph`)."""
+    from .web.exporter import export_graph_html
+    with _open(workspace) as ws:
+        target = Path(out).resolve() if out is not None else (
+            ws.reports_dir / f"graph-r{ws.store.current_revision():04d}.html"
+        )
+        path = export_graph_html(ws.store, ws.run_id, target)
         console.print(f"[green]✓[/green] graph written: {path}", soft_wrap=True)
 
 

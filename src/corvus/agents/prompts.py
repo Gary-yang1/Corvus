@@ -12,6 +12,7 @@ import secrets
 from dataclasses import dataclass
 from typing import Any
 
+from ..goals import ResolvedGoal
 from ..models import AuditUnit, Convention, EvidenceRecord, HypothesisRecord, MethodSummary, SharedFact, SkillSpec, \
     TargetSymbol
 from .schemas import ROLE_SCHEMAS
@@ -54,6 +55,13 @@ ROLE_INTRO = {
         "使用 corvus-mcp 定向抽查 0 命中技能、疑似遗漏入口文件与高频未解析调用边，补充精确且真实存在于快照中的 "
         "`extra_targets`（含 `skill_id`）或修正后的 `extra_rules`，严禁编造不存在的符号。"
     ),
+    "auth_recon": (
+        "你是 corvus 的 Auth Surface Recon Agent（Phase 4 鉴权面与路由语义侦察）："
+        "仅针对已静态收敛出的可达高危汇聚点候选入口清单，结合全局安全配置、过滤器/拦截器注册链、类与方法级鉴权注解及构建依赖，"
+        "逐一核查每个候选入口的真实鉴权状态（`public` / `authenticated` / `unknown`），提取代码中静态可证的鉴权绕过原语（`bypass_primitives`），"
+        "并确认当前 Web 框架的路由匹配语义（`routing_semantics`）。"
+        "所有结论严格限定为防御性白盒静态代码审计，必须附带可校验快照原文证据，严禁生成任何攻击 Payload 或渗透利用指令。"
+    ),
     "summarize": "你是 corvus 的 Summarize Agent：对一个热点方法自底向上生成结构化方法摘要（控制事实 + 污点传递），供全批次复用。",
     "analyze": "你是 corvus 的 Analyze Agent：针对一个审计单元逐项回答必答步骤，每个回答都要引用可校验证据；有风险才提出假设。",
     "challenge": "你是 corvus 的 Challenge Agent（独立盲审）：你只看到一条假设和它的已校验证据，任务是主动寻找能推翻该假设的反证。"
@@ -65,6 +73,9 @@ ROLE_INTRO = {
 class Prompt:
     system: str
     user: str
+
+
+PromptBundle = Prompt
 
 
 def wrap_untrusted_code(label: str, content: str) -> str:
@@ -185,6 +196,83 @@ def build_recon_audit_prompt(
         output_contract("recon_audit"),
     )
     return Prompt(_system("recon_audit", yasa_enabled=yasa_enabled), user)
+
+
+def build_auth_recon_prompt(
+    goal: ResolvedGoal,
+    candidate_entries: list[dict[str, Any]],
+    security_controls: list[dict[str, Any]],
+    deps: list[dict[str, Any]],
+    *,
+    conventions: list[Convention] | None = None,
+    yasa_enabled: bool = False,
+) -> PromptBundle:
+    """Phase 4 goal-driven auth surface & routing semantics recon prompt."""
+    goal_block = (
+        f"# Phase 4 目标链路鉴权面与路由语义侦察\n"
+        f"## 当前审计目标\n"
+        f"- 目标 ID：`{goal.id}`（复合技能：`{goal.skill_id}`）\n"
+        f"- 目标名称：{goal.title}\n"
+        f"- 目标说明：{goal.description}\n"
+        f"- 前置暴露条件（`entry_exposure`）：`{goal.entry_exposure}`\n"
+        f"- 允许鉴权绕过拼接（`allow_bypass_join`）：`{goal.allow_bypass_join}`\n"
+        f"- 强鉴权自动剪枝（`prune_authenticated`）：`{goal.prune_authenticated}`\n"
+        f"- 聚合终端汇聚点技能（`impact_skills`）：{', '.join(f'`{s}`' for s in goal.impact_skills)}"
+    )
+    audit_rules = (
+        "## 核查范围与取证铁律\n"
+        "1. **聚焦候选高危入口，禁止全库枚举无关 CRUD 接口**：\n"
+        "   下方 `candidate_entries` 是静态引擎通过 Sink-first 反向切片已确认可达高危汇聚点的去重候选入口清单。"
+        "你**只需**对 `candidate_entries` 中的入口逐一输出 `entry_verdicts`（`entry_symbol` 必须与清单中入口符号严格一致，并补全类级+方法级拼接后的 `route_pattern` 与 `http_methods`），严禁浪费调用预算扫描无关业务接口。\n"
+        "2. **原文 SHA-256 证据硬门禁与防幻觉规则（ADR-007）**：\n"
+        "   - 通过 `corvus-mcp`（`fs.read_lines` / `fs.grep` / `q.filters` / `q.config` / `q.symbol`）核查全局安全配置类"
+        "（如 Spring Security `SecurityFilterChain` / `WebSecurityConfigurerAdapter`、Shiro `ShiroFilterFactoryBean`、Sa-Token、自定义 `Filter` / `HandlerInterceptor` / `Aspect`）"
+        "以及每个候选入口所在控制器类与方法的鉴权注解（如 `@PreAuthorize`、`@Secured`、`@RequiresPermissions`、`@SaCheckLogin`、`@SaIgnore`、`@PermitAll`）。\n"
+        "   - 每条判定为 `public` 或 `authenticated` 的 `entry_verdicts`，以及每条 `bypass_primitives`，**必须在顶层 `evidence` 数组中提供真实快照源码/配置 `EvidenceItem`"
+        "（精确包含 `path`、`start_line`、`end_line` 与逐字原文 `quote`），并在对应条目的 `evidence` 字段引用其 `key`**。\n"
+        "   - 若权限表从数据库/配置中心动态加载、拦截器匹配范围静态不可判定、或未找到明确源码证据，**必须诚实标为 `unknown`**"
+        "（任何无有效 SHA-256 证据支撑的 `authenticated` 结论均会被校验器自动降级为 `unknown`，严禁凭猜测输出 `authenticated`）。\n"
+        "3. **静态可证鉴权绕过原语提取（`bypass_primitives`）**：\n"
+        "   - 若 `allow_bypass_join` 为真且代码中真实存在静态可证的鉴权绕过缺陷（仅限 `prefix_permit`、`trailing_slash`、`semicolon_matrix`、"
+        "`path_traversal_norm`、`path_suffix`、`method_mismatch`、`header_or_forward_spoof`、`jwt_or_token_flaw`、`custom_filter_fallthrough`），"
+        "如实填写 `control_symbol_or_path`、`applies_to_patterns`、`allowed_http_methods` 及路由匹配前置开关（`requires_semicolon`、`requires_suffix_match`、`requires_trailing_slash_match`）；若代码中不存在此类缺陷则保持空数组 `[]`，禁止凭空臆造。\n"
+        "4. **Web 框架路由匹配语义核查（`routing_semantics`）**：\n"
+        "   - 结合构建依赖版本（如 Spring Boot 2.x vs 3.x）与 Web/Security 配置，确认并填写 `framework`、`spring_boot_version`、"
+        "`matcher_type`（`PathPatternParser` vs `AntPathMatcher` vs `Regex` vs `Servlet` vs `Unknown`）、"
+        "`rejects_semicolon`（如 Spring Security `StrictHttpFirewall` 默认拒绝分号 `;`）、"
+        "`suffix_pattern_enabled`（后缀匹配开关）与 `trailing_slash_match_enabled`（尾部斜杠匹配开关）。\n"
+        "5. **纯白盒静态代码审计边界**：\n"
+        "   - `summary`、`reason` 与 `notes` 仅做客观的静态代码机制描述，**严禁输出任何武器化攻击 Payload、利用脚本或渗透指令**。"
+    )
+    active_convs = [
+        {"key": c.key, "value": c.value, "status": str(c.status)}
+        for c in (conventions or [])
+        if str(c.status) != "rejected"
+    ]
+    conv_block = (
+        wrap_untrusted_code("已知项目约定（conventions）", json.dumps(active_convs, ensure_ascii=False, indent=2))
+        if active_convs
+        else ""
+    )
+    user = _join(
+        goal_block,
+        audit_rules,
+        conv_block,
+        wrap_untrusted_code(
+            "候选高危入口清单（candidate_entries，仅需核查此列表中的入口）",
+            json.dumps(candidate_entries, ensure_ascii=False, indent=2),
+        ),
+        wrap_untrusted_code(
+            "静态索引已识别的安全控制类/过滤器（security_controls）",
+            json.dumps(security_controls, ensure_ascii=False, indent=2),
+        ),
+        wrap_untrusted_code(
+            "安全与 Web 框架构建依赖（deps）",
+            json.dumps(deps, ensure_ascii=False, indent=2),
+        ),
+        output_contract("auth_recon"),
+    )
+    return Prompt(_system("auth_recon", yasa_enabled=yasa_enabled), user)
 
 
 def build_summarize_prompt(skill: SkillSpec, active_refs: list[str], symbol_code: str,

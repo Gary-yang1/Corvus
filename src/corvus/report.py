@@ -14,6 +14,8 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from .goal_composer import load_goal_funnel
+from .goals import is_goal_skill_id
 from .models import AuditRun, AuditUnit, EvidenceRecord, FindingRecord, GapRecord, HypothesisRecord, ReviewRecord
 from .review import (
     ReviewItem,
@@ -44,6 +46,14 @@ DISCLAIMER = (
 VERDICT_LABEL = {"confirmed": "已确认", "dismissed": "已排除", "inconclusive": "证据不足"}
 STANCE_LABEL = {"support": "支持", "refute": "反驳", "context": "背景"}
 CHALLENGE_LABEL = {"not_found": "未找到反证", "refuted": "找到有效反证", "undetermined": "无法判断"}
+GOAL_CHAIN_LABEL = {
+    "direct_unauth": "直达未授权",
+    "bypass_join": "鉴权绕过拼接",
+    "unknown_exposure": "待核验暴露面",
+    "unverified_exposure": "待核验暴露面",
+    "any_exposure": "任意暴露面",
+    "excluded_authenticated_entry": "强鉴权排除",
+}
 COST_ROLES = ("recon", "ranker", "summarize", "analyze", "followup", "challenge", "verify")
 FENCE_LANG = {".java": "java", ".xml": "xml", ".sql": "sql", ".yml": "yaml", ".yaml": "yaml",
               ".properties": "properties", ".gradle": "groovy"}
@@ -86,7 +96,7 @@ def build_report(
         "title": f"{repo['repo_identity'] if repo else run.project_id} · {run_id} · {heading}",
         "stage": stage,
         "revision": store.current_revision(run_id),
-        "batch": _batch(store, run, skills, repo),
+        "batch": _batch(store, run, skills, repo, run_dir=eff_run_dir),
         "cost": _cost(store, run, skills, unit_of),
         "summary": _summary(run_id, skills, units, hyps, gaps, findings, confirmed, pending),
         "findings": _findings(findings, confirmed, latest, items, src_root, run_dir=eff_run_dir),
@@ -97,9 +107,9 @@ def build_report(
     }
 
 
-def _batch(store: BlackboardStore, run: AuditRun, skills: dict, repo) -> dict:
+def _batch(store: BlackboardStore, run: AuditRun, skills: dict, repo, *, run_dir: Path | None = None) -> dict:
     active_refs = {ref for c in store.list_conventions() for ref in c.active_refs}
-    return {
+    out = {
         "run_id": run.id,
         "project_id": run.project_id,
         "repo_identity": repo["repo_identity"] if repo else run.project_id,
@@ -118,6 +128,10 @@ def _batch(store: BlackboardStore, run: AuditRun, skills: dict, repo) -> dict:
         "budget": run.budget,
         "artifacts": [a.model_dump(mode="json") for a in store.list_artifacts()],
     }
+    funnel = load_goal_funnel(run_dir)
+    if funnel is not None:
+        out["goal_funnel"] = funnel
+    return out
 
 
 def _cost(store: BlackboardStore, run: AuditRun, skills: dict, unit_of: dict[str, AuditUnit]) -> dict:
@@ -141,17 +155,29 @@ def _cost(store: BlackboardStore, run: AuditRun, skills: dict, unit_of: dict[str
             p50[role] += lo
             p90[role] += hi
     attempts, tokens, cost = Counter(), Counter(), Counter()
+    attempt_models: dict[str, str] = {}
     for a in store.list_attempts():
         attempts[a.agent_role] += 1
         tokens[a.agent_role] += a.tokens_in + a.tokens_out
         cost[a.agent_role] += a.cost
+        if a.model and a.agent_role not in attempt_models:
+            attempt_models[a.agent_role] = a.model
+
+    def _model_of(role: str) -> str:
+        explicit = run.agents.get(role, {}).get("model", "")
+        if explicit:
+            return explicit
+        if role in ("auth_recon", "recon_audit"):
+            return run.agents.get("recon", {}).get("model", "") or attempt_models.get(role, "")
+        return attempt_models.get(role, "")
+
     keys = ("planned_tasks", "attempts", "p50_k", "p90_k", "actual_k", "cost")
     rows = [{
-        "role": role, "model": run.agents.get(role, {}).get("model", ""),
+        "role": role, "model": _model_of(role),
         "planned_tasks": planned[role], "attempts": attempts[role],
         "p50_k": round(p50[role] / 1000, 1), "p90_k": round(p90[role] / 1000, 1),
         "actual_k": round(tokens[role] / 1000, 1), "cost": round(cost[role], 4),
-    } for role in dict.fromkeys([*COST_ROLES, *run.agents])
+    } for role in dict.fromkeys([*COST_ROLES, *run.agents, *attempts])
         if planned[role] or attempts[role] or role in run.agents]
     return {
         "rows": rows,
@@ -331,13 +357,21 @@ def _units(units: list[AuditUnit], hyps: list[HypothesisRecord], gaps: list[GapR
         owner = g.unit_id or unit_of_hyp.get(g.hyp_id)
         if owner:
             gaps_of_unit[owner] += 1
-    return [{
-        "id": u.id, "skill_id": u.skill_id, "unit_mode": u.unit_mode, "applicable": u.applicable,
-        "target_symbol": targets[u.target_id], "label": symbol_label(targets[u.target_id]),
-        "status": u.status, "conclusion": u.conclusion, "reason": u.reason,
-        "prefilter_verdict": u.prefilter.get("verdict", ""),
-        "hypotheses": hyps_of_unit[u.id], "gaps": gaps_of_unit[u.id],
-    } for u in units]
+    def _unit_row(u: AuditUnit) -> dict:
+        row = {
+            "id": u.id, "skill_id": u.skill_id, "unit_mode": u.unit_mode, "applicable": u.applicable,
+            "target_symbol": targets[u.target_id], "label": symbol_label(targets[u.target_id]),
+            "status": u.status, "conclusion": u.conclusion, "reason": u.reason,
+            "prefilter_verdict": u.prefilter.get("verdict", ""),
+            "hypotheses": hyps_of_unit[u.id], "gaps": gaps_of_unit[u.id],
+        }
+        if is_goal_skill_id(u.skill_id):
+            ck = str(u.prefilter.get("chain_kind") or "")
+            row["chain_kind"] = ck
+            row["chain_label"] = GOAL_CHAIN_LABEL.get(ck, "")
+        return row
+
+    return [_unit_row(u) for u in units]
 
 
 def _summaries(store: BlackboardStore, run_id: str, units: list[AuditUnit]) -> dict:
@@ -469,6 +503,28 @@ def _markdown(report: dict) -> list[str]:
         ["检查项", "适用单元", "完整覆盖", "已证实安全", "有假设", "部分完成", "失败", "预算跳过", "待完成",
          "继承", "预筛排除", "Finding 生效/新增/持续/退出", "待复核", "缺口"],
         [summary_row(summary["total"])] + [summary_row(s) for s in summary["by_skill"]], numeric=set(range(1, 14)))
+    if batch.get("goal_funnel"):
+        gf = batch["goal_funnel"]
+        impacts_str = "、".join(gf.get("impact_skills") or []) or "—"
+        lines += [
+            "",
+            f"目标链路收敛漏斗（目标 `{_md(gf.get('goal_id', ''))}` · 暴露条件 `{_md(gf.get('entry_exposure', ''))}` · 汇聚点技能 {_md(impacts_str)}）：",
+            "",
+        ]
+        lines += _table(
+            ["高危 Sink 候选", "可达候选链", "去重候选入口", "直达未授权", "鉴权绕过拼接", "待核验保留", "强鉴权排除", "路由冲突拦截"],
+            [[
+                str(gf.get("total_sink_targets", 0)),
+                str(gf.get("reachable_sink_candidates", 0)),
+                str(gf.get("distinct_candidate_entries", 0)),
+                str(gf.get("retained_direct_units", 0)),
+                str(gf.get("retained_bypass_units", 0)),
+                str(gf.get("retained_unknown_units", 0)),
+                str(gf.get("pruned_authenticated_units", 0)),
+                str(gf.get("pruned_route_incompatible_joins", 0)),
+            ]],
+            numeric=set(range(8)),
+        )
     lines += ["", DISCLAIMER]
 
     findings = report["findings"]
@@ -531,7 +587,11 @@ def _markdown(report: dict) -> list[str]:
         [[_md(u["id"]), _md(u["skill_id"]), u["unit_mode"], _md(u["label"]),
           _md(u["status"]) + (f" / {u['conclusion']}" if u["conclusion"] else ""),
           _md("、".join(u["hypotheses"]) or "—"), str(u["gaps"]),
-          _md((f"预筛 {u['prefilter_verdict']} · " if u["prefilter_verdict"] else "") + (u["reason"] or "—"))]
+          _md(
+              (f"[{u['chain_label']}] " if u.get("chain_label") else "")
+              + (f"预筛 {u['prefilter_verdict']} · " if u["prefilter_verdict"] else "")
+              + (u["reason"] or "—")
+          )]
          for u in report["units"]])
 
     summaries = report["summaries"]

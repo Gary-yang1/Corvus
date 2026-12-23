@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..deps_fetcher import DependencyJarRequest
 from ..discovery import DiscoveryRules
+from ..goals import AuthBypassPrimitive, EntryAuthVerdict, RoutingSemantics
 from ..models import ChallengeVerdict, EvidenceKind, Stance, UnitConclusion, UnitMode
+
+_JSON_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*\n(.*?)\n\s*```", re.S)
 
 
 class _Out(BaseModel):
@@ -128,6 +133,21 @@ class ReconAuditOutput(_Out):
     evidence: list[EvidenceItem] = Field(default_factory=list)
 
 
+class AuthSurfaceOutput(_Out):
+    routing_semantics: RoutingSemantics = Field(default_factory=RoutingSemantics)
+    bypass_primitives: list[AuthBypassPrimitive] = Field(default_factory=list)
+    entry_verdicts: list[EntryAuthVerdict] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _unique_evidence_keys(self) -> "AuthSurfaceOutput":
+        keys = [e.key for e in self.evidence]
+        if len(keys) != len(set(keys)):
+            raise ValueError(f"duplicate evidence keys: {keys}")
+        return self
+
+
 class RankOutput(_Out):
     score: int = Field(ge=0, le=3)
     reason: str
@@ -203,6 +223,7 @@ class ChallengeOutput(_Out):
 ROLE_SCHEMAS: dict[str, type[_Out]] = {
     "recon": ReconOutput,
     "recon_audit": ReconAuditOutput,
+    "auth_recon": AuthSurfaceOutput,
     "rank": RankOutput,
     "summarize": SummarizeOutput,
     "analyze": AnalyzeOutput,
@@ -214,3 +235,24 @@ ROLE_SCHEMAS: dict[str, type[_Out]] = {
 def parse_output(role: str, payload: dict) -> BaseModel:
     """Validate a decoded JSON payload against the role schema (pydantic ValidationError is a ValueError)."""
     return ROLE_SCHEMAS[role].model_validate(payload)
+
+
+def parse_and_validate(role: str, raw: dict[str, Any] | str) -> BaseModel:
+    """Decode (when `raw` is JSON or fenced text) and validate against `ROLE_SCHEMAS[role]`."""
+    if isinstance(raw, dict):
+        return parse_output(role, raw)
+    if not isinstance(raw, str):
+        raise ValueError(f"expected dict or JSON string for role {role!r}, got {type(raw).__name__}")
+    candidates = [m.group(1) for m in _JSON_FENCE_RE.finditer(raw)] + [raw]
+    decoder = json.JSONDecoder()
+    for chunk in candidates:
+        for idx, ch in enumerate(chunk):
+            if ch != "{":
+                continue
+            try:
+                obj, _ = decoder.raw_decode(chunk, idx)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                return parse_output(role, obj)
+    raise ValueError(f"no JSON object found in agent output: {raw[:200]!r}")

@@ -89,6 +89,15 @@ class JdkConfig(_Section):
 
 MAVEN_MODES = ("disabled", "local_only", "download")
 YASA_MODES = ("auto", "on", "off")
+GOAL_EXPOSURES = ("unauthenticated_or_bypass", "public_only", "any")
+
+
+class GoalConfig(_Section):
+    id: str | None = None                         # e.g. "unauth-rce"; None = standard multi-skill mode
+    entry_exposure: str = "unauthenticated_or_bypass"  # unauthenticated_or_bypass | public_only | any
+    impact_skills: list[str] = Field(default_factory=list)
+    allow_bypass_join: bool = True
+    prune_authenticated: bool = True
 
 
 class MavenConfig(_Section):
@@ -130,6 +139,7 @@ class CorvusConfig(_Section):
     jdk: JdkConfig = Field(default_factory=JdkConfig)
     maven: MavenConfig = Field(default_factory=MavenConfig)
     yasa: YasaConfig = Field(default_factory=YasaConfig)
+    goal: GoalConfig = Field(default_factory=GoalConfig)
     artifacts: list[ArtifactConfig] = Field(default_factory=list)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     targets: TargetsConfig = Field(default_factory=TargetsConfig)
@@ -892,6 +902,9 @@ def default_config(
     maven: str | None = None,
     yasa_mode: str | None = None,
     yasa_home: str | None = None,
+    goal_id: str | None = None,
+    goal_exposure: str | None = None,
+    goal_impact_skills: list[str] | None = None,
 ) -> CorvusConfig:
     cfg = CorvusConfig(
         source=SourceConfig(repo=repo, commit=commit),
@@ -904,4 +917,13 @@ def default_config(
         apply_maven_choice(cfg, maven)
     if yasa_mode is not None or yasa_home is not None:
         apply_yasa_choice(cfg, mode=yasa_mode, home=yasa_home)
+    if goal_id is not None or goal_exposure is not None or goal_impact_skills is not None:
+        from .goals import apply_goal_choice
+
+        apply_goal_choice(
+            cfg,
+            goal_id=goal_id,
+            entry_exposure=goal_exposure,
+            impact_skills=goal_impact_skills,
+        )
     return cfg

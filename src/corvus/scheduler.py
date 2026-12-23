@@ -23,12 +23,14 @@ from .agents.base import AgentAdapter, AgentRequest, AgentResponse
 from .agents.mock_adapter import MockAgentAdapter
 from .agents.prompts import (
     build_analyze_prompt,
+    build_auth_recon_prompt,
     build_recon_audit_prompt,
     build_recon_prompt,
     build_simple_prompt,
 )
 from .agents.schemas import (
     AnalyzeOutput,
+    AuthSurfaceOutput,
     EvidenceItem,
     ExtraTarget,
     FollowupOutput,
@@ -40,6 +42,7 @@ from .config import CorvusConfig, resolve_yasa
 from .deps_fetcher import MaterializeReport, materialize_dependency_jars
 from .discovery import (
     DiscoveryRules,
+    SinkRule,
     analyze_coverage_anomalies,
     load_discovery_rules,
     merge_discovery_rules,
@@ -49,6 +52,19 @@ from .discovery import (
     validate_discovery_rules,
 )
 from .explore_events import ExploreEventRecorder
+from .goal_composer import (
+    compose_goal_chain_units,
+    extract_goal_candidate_chains,
+    persist_auth_surface_facts,
+)
+from .goals import (
+    BUILTIN_GOALS,
+    ResolvedGoal,
+    build_goal_skill_spec,
+    is_goal_skill_id,
+    resolve_goal,
+    resolve_goal_reference_path,
+)
 from .indexer.query import build_index, q_deps, q_entries, q_filters, q_sinks
 from .mcp_broker import ToolBroker
 from .models import (
@@ -77,6 +93,7 @@ from .models import (
 from .planner import PlanEstimate, build_plan, record_usage_stats
 from .prefilter import ClosureGraph, build_closure_graph, generate_and_prefilter_units, unit_closure_symbols
 from .scoring import compute_hypothesis_score, compute_path_key, compute_root_key
+from .skills import builtin_skills_dir, discover_skills
 from .store import BlackboardStore
 from .summaries import add_task_dependencies
 from .tools.decompiler import DecompilerAdapter
@@ -219,6 +236,9 @@ class ReconRunSummary:
     rejected_dependency_jars: list[str] = field(default_factory=list)
     dependency_gaps: list[str] = field(default_factory=list)
     rules_path: str | None = None
+    goal_id: str | None = None
+    auth_recon_executed: bool = False
+    goal_funnel: dict[str, Any] = field(default_factory=dict)
 
 
 def _utc_now() -> datetime:
@@ -340,7 +360,7 @@ class BlackboardScheduler:
 
     def _adapter_for(self, role: str) -> AgentAdapter:
         candidates = [role]
-        if role == "recon_audit":
+        if role in ("recon_audit", "auth_recon"):
             candidates.append("recon")
         elif role == "rank":
             candidates.append("ranker")
@@ -355,14 +375,14 @@ class BlackboardScheduler:
     def _model_for(self, role: str) -> str:
         cfg_key = "ranker" if role == "rank" else role
         agent_cfg = self.config.agents.get(cfg_key)
-        if agent_cfg is None and role == "recon_audit":
+        if agent_cfg is None and role in ("recon_audit", "auth_recon"):
             agent_cfg = self.config.agents.get("recon")
         return agent_cfg.model if agent_cfg else ""
 
     def _timeout_for(self, role: str) -> int:
         cfg_key = "ranker" if role == "rank" else role
         agent_cfg = self.config.agents.get(cfg_key)
-        if agent_cfg is None and role == "recon_audit":
+        if agent_cfg is None and role in ("recon_audit", "auth_recon"):
             agent_cfg = self.config.agents.get("recon")
         return agent_cfg.timeout_s if agent_cfg else 600
 
@@ -454,6 +474,174 @@ class BlackboardScheduler:
                 closure.add(val)
         return closure
 
+    def _resolve_active_goal_context(
+        self,
+    ) -> tuple[ResolvedGoal, SkillSpec, dict[str, SkillSpec]] | None:
+        """Resolve `(ResolvedGoal, goal_skill_spec, impact_specs)` when goal mode is active, else None."""
+        cfg_goal_id = (self.config.goal.id or "").strip() if self.config.goal else ""
+        frozen_goal_sid = next((sid for sid in self.skills if is_goal_skill_id(sid)), None)
+        if not cfg_goal_id and frozen_goal_sid is None:
+            return None
+
+        custom_dir = Path(self.config.skills.custom_dir) if self.config.skills.custom_dir else None
+        catalog = discover_skills(builtin_skills_dir(), custom_dir=custom_dir)
+        for sid, spec in self.skills.items():
+            if not is_goal_skill_id(sid):
+                catalog[sid] = spec
+
+        if cfg_goal_id:
+            goal = resolve_goal(self.config, available_skills=catalog)
+        else:
+            assert frozen_goal_sid is not None
+            slug = frozen_goal_sid[len("goal-"):]
+            if slug in BUILTIN_GOALS:
+                goal = resolve_goal(self.config, available_skills=catalog, override_goal=slug)
+            else:
+                frozen_spec = self.skills[frozen_goal_sid]
+                inferred_impacts: list[str] = []
+                for rel in frozen_spec.references:
+                    fname = Path(rel).name
+                    if "--" in fname:
+                        src_sid = fname.split("--", 1)[0]
+                        if (
+                            src_sid in catalog
+                            and str(catalog[src_sid].unit_mode) == str(UnitMode.sink)
+                            and src_sid not in inferred_impacts
+                        ):
+                            inferred_impacts.append(src_sid)
+                if not inferred_impacts:
+                    inferred_impacts = [
+                        sid for sid, sp in catalog.items() if str(sp.unit_mode) == str(UnitMode.sink)
+                    ][:1]
+                goal = resolve_goal(
+                    self.config,
+                    available_skills=catalog,
+                    override_goal=slug,
+                    override_impact_skills=inferred_impacts,
+                )
+
+        if goal is None:
+            return None
+        goal_skill = self.skills.get(goal.skill_id)
+        if goal_skill is None:
+            goal_skill = build_goal_skill_spec(goal, catalog)
+            self.skills[goal.skill_id] = goal_skill
+        impact_specs = {sid: catalog[sid] for sid in goal.impact_skills}
+        return goal, goal_skill, impact_specs
+
+    def _normalize_active_references(
+        self,
+        raw_active_refs: dict[str, list[str]],
+        goal_ctx: tuple[ResolvedGoal, SkillSpec, dict[str, SkillSpec]] | None,
+    ) -> dict[str, list[str]]:
+        """Validate `active_references` and normalize cross-skill cards onto `goal-<id>` when active."""
+        valid_refs_by_skill: dict[str, list[str]] = {}
+        for sid, rels in raw_active_refs.items():
+            spec = self.skills.get(sid)
+            if spec is not None:
+                if is_goal_skill_id(sid):
+                    bucket = valid_refs_by_skill.setdefault(sid, [])
+                    for rel in rels:
+                        mapped = rel if rel in spec.references else resolve_goal_reference_path(spec, sid, rel)
+                        if mapped and mapped in spec.references and mapped not in bucket:
+                            bucket.append(mapped)
+                    if not bucket:
+                        valid_refs_by_skill.pop(sid, None)
+                else:
+                    valid = [r for r in rels if r in spec.references]
+                    if valid:
+                        bucket = valid_refs_by_skill.setdefault(sid, [])
+                        for r in valid:
+                            if r not in bucket:
+                                bucket.append(r)
+                continue
+
+            if goal_ctx is not None:
+                _, goal_skill, _ = goal_ctx
+                bucket = valid_refs_by_skill.setdefault(goal_skill.id, [])
+                for rel in rels:
+                    mapped = resolve_goal_reference_path(goal_skill, sid, rel)
+                    if mapped and mapped in goal_skill.references and mapped not in bucket:
+                        bucket.append(mapped)
+                if not bucket:
+                    valid_refs_by_skill.pop(goal_skill.id, None)
+        return valid_refs_by_skill
+
+    def _normalize_goal_discovery_rules(
+        self,
+        rules: DiscoveryRules,
+        goal_ctx: tuple[ResolvedGoal, SkillSpec, dict[str, SkillSpec]] | None,
+    ) -> DiscoveryRules:
+        """Map `goal-<id>`-tagged dynamic sink/fallback rules onto an underlying impact sink skill."""
+        if goal_ctx is None:
+            return rules
+        goal, goal_skill, impact_specs = goal_ctx
+        default_impact = goal.impact_skills[0]
+        norm_sinks: list[SinkRule] = []
+        changed = False
+        for r in rules.extra_sinks:
+            if r.skill_id == goal_skill.id:
+                target_sid = r.category.strip() if r.category.strip() in impact_specs else default_impact
+                norm_sinks.append(
+                    SinkRule(
+                        owner=r.owner,
+                        method=r.method,
+                        skill_id=target_sid,
+                        category=r.category or target_sid,
+                        reason=r.reason,
+                    )
+                )
+                changed = True
+            else:
+                norm_sinks.append(r)
+
+        norm_kw = {k: list(v) for k, v in rules.fallback_keywords.items()}
+        if goal_skill.id in norm_kw:
+            pats = norm_kw.pop(goal_skill.id)
+            merged_pats = list(dict.fromkeys([*norm_kw.get(default_impact, []), *pats]))
+            if merged_pats:
+                norm_kw[default_impact] = merged_pats
+            changed = True
+
+        if not changed:
+            return rules
+        return DiscoveryRules(
+            frameworks=list(rules.frameworks),
+            entry_annotations=list(rules.entry_annotations),
+            entry_base_classes=list(rules.entry_base_classes),
+            extra_sinks=norm_sinks,
+            extra_controls=list(rules.extra_controls),
+            fallback_keywords=norm_kw,
+        )
+
+    def _refresh_units_after_discovery(
+        self,
+        merged_rules: DiscoveryRules,
+        goal_ctx: tuple[ResolvedGoal, SkillSpec, dict[str, SkillSpec]] | None,
+    ) -> None:
+        regular_skills = [s for s in self.skills.values() if not is_goal_skill_id(s.id)]
+        if regular_skills:
+            generate_and_prefilter_units(
+                self.store,
+                self.run_id,
+                regular_skills,
+                closure_depth=self.config.prefilter.closure_depth,
+                src_root=self.src_root,
+                discovery_rules=merged_rules,
+            )
+        if goal_ctx is not None:
+            goal, goal_skill, impact_specs = goal_ctx
+            compose_goal_chain_units(
+                self.store,
+                self.run_id,
+                goal,
+                goal_skill,
+                impact_specs,
+                closure_depth=self.config.prefilter.closure_depth,
+                src_root=self.src_root,
+                run_dir=self.run_dir,
+            )
+
     def _filter_shared_facts_for_unit(
         self,
         conn_store: BlackboardStore,
@@ -464,6 +652,20 @@ class BlackboardScheduler:
     ) -> list[SharedFact]:
         if not shared_facts:
             return []
+        is_goal_unit = is_goal_skill_id(unit.skill_id)
+        explicit_ids: set[str] = set()
+        unit_entries: set[str] = set()
+        if is_goal_unit:
+            raw_sf_ids = unit.prefilter.get("shared_fact_ids")
+            if isinstance(raw_sf_ids, list):
+                explicit_ids = {str(x) for x in raw_sf_ids if isinstance(x, str) and x}
+            raw_entries = unit.prefilter.get("entries")
+            if isinstance(raw_entries, list):
+                unit_entries = {str(x) for x in raw_entries if isinstance(x, str) and x}
+            entry_sym = unit.prefilter.get("entry_symbol")
+            if isinstance(entry_sym, str) and entry_sym:
+                unit_entries.add(entry_sym)
+
         closure_owners = {
             sid.removeprefix("java:").partition("#")[0]
             for sid in closure
@@ -474,8 +676,17 @@ class BlackboardScheduler:
             sym = conn_store.get_symbol(target.symbol_id)
             if sym and sym.path:
                 unit_paths.add(sym.path.replace("\\", "/").lstrip("./"))
+
+        prioritized: list[SharedFact] = []
         filtered: list[SharedFact] = []
         for sf in shared_facts:
+            if is_goal_unit and (sf.id in explicit_ids or sf.kind == "auth.routing_semantics"):
+                prioritized.append(sf)
+                continue
+            if is_goal_unit and explicit_ids and sf.kind in ("auth.entry_surface", "auth.bypass_primitive"):
+                if sf.kind == "auth.entry_surface" and sf.scope_symbol_or_path in unit_entries:
+                    prioritized.append(sf)
+                continue
             scope = (sf.scope_symbol_or_path or "").strip()
             if not scope or scope in ("*", "global", "project", "app"):
                 filtered.append(sf)
@@ -490,7 +701,7 @@ class BlackboardScheduler:
             norm_path = scope.replace("\\", "/").lstrip("./")
             if norm_path in unit_paths or _is_config_or_dep_file(norm_path):
                 filtered.append(sf)
-        return filtered
+        return [*prioritized, *filtered]
 
     def _task_skill_id(self, conn_store: BlackboardStore, task: TaskRecord) -> str | None:
         """Resolve which `skill_id` owns `task` (or None for run-level tasks like `recon`)."""
@@ -943,19 +1154,25 @@ class BlackboardScheduler:
         items: list[ExtraTarget],
         *,
         source: str,
+        goal_ctx: tuple[ResolvedGoal, SkillSpec, dict[str, SkillSpec]] | None = None,
     ) -> tuple[list[str], list[str]]:
         """Validate `extra_targets` against snapshot symbols and persist valid ones with `index_details`."""
         added: list[str] = []
         rejected: list[str] = []
+        allowed_skill_ids = set(self.skills)
+        if goal_ctx is not None:
+            allowed_skill_ids.update(goal_ctx[2])
         for item in items:
             kind = str(item.kind).strip().lower()
             if kind not in ("entry", "sink", "config"):
                 rejected.append(f"{item.symbol}: invalid kind '{item.kind}'")
                 continue
             skill_id = item.skill_id.strip() if item.skill_id else None
-            if skill_id and skill_id not in self.skills:
+            if skill_id and skill_id not in allowed_skill_ids:
                 rejected.append(f"{item.symbol}: unknown skill_id '{skill_id}'")
                 continue
+            if goal_ctx is not None and kind == "sink" and skill_id == goal_ctx[1].id:
+                skill_id = goal_ctx[0].impact_skills[0]
             matches = resolve_target_symbols(self.store, item.symbol)
             if not matches:
                 rejected.append(f"{item.symbol}: symbol not found in snapshot index")
@@ -999,6 +1216,7 @@ class BlackboardScheduler:
         merged_rules: DiscoveryRules,
         rejected_rules: list[str],
         *,
+        goal_ctx: tuple[ResolvedGoal, SkillSpec, dict[str, SkillSpec]] | None = None,
         maven_mode: str | None = None,
         decompiler_adapter: DecompilerAdapter | None = None,
         skip_dep_coords: set[tuple[str, str]] | None = None,
@@ -1102,8 +1320,10 @@ class BlackboardScheduler:
                         self._invalidate_closure_graph()
                         reindexed = True
 
+                rule_skills = {**self.skills, **goal_ctx[2]} if goal_ctx is not None else self.skills
+                norm_extra_rules = self._normalize_goal_discovery_rules(audit_parsed.extra_rules, goal_ctx)
                 clean_extra, extra_rejected = validate_discovery_rules(
-                    audit_parsed.extra_rules, self.store, self.skills, src_root=self.src_root,
+                    norm_extra_rules, self.store, rule_skills, src_root=self.src_root,
                 )
                 rejected_rules.extend(extra_rejected)
                 if not clean_extra.is_empty():
@@ -1131,18 +1351,11 @@ class BlackboardScheduler:
                     self._refresh_yasa_cache_if_enabled(on_progress=on_progress)
 
                 added_targets, rejected_targets = self._persist_extra_targets(
-                    audit_parsed.extra_targets, source="recon_audit",
+                    audit_parsed.extra_targets, source="recon_audit", goal_ctx=goal_ctx,
                 )
                 if reindexed or clean_extra.fallback_keywords or added_targets:
                     _emit("Phase 3/3 · 增量预筛补充审计单元...")
-                    generate_and_prefilter_units(
-                        self.store,
-                        self.run_id,
-                        list(self.skills.values()),
-                        closure_depth=self.config.prefilter.closure_depth,
-                        src_root=self.src_root,
-                        discovery_rules=merged_rules,
-                    )
+                    self._refresh_units_after_discovery(merged_rules, goal_ctx)
 
                 self.events.record_attempt_verified(
                     stage="recon",
@@ -1181,6 +1394,181 @@ class BlackboardScheduler:
             self.broker.revoke_attempt_token(token)
         return merged_rules, rules_path, reindexed, added_targets, rejected_targets, dep_report
 
+    def _run_auth_recon_phase(
+        self,
+        goal: ResolvedGoal,
+        goal_skill: SkillSpec,
+        candidate_entries: list[dict[str, Any]],
+        *,
+        on_progress: Callable[[str], None] | None = None,
+        on_stream: Callable[[str], None] | None = None,
+    ) -> bool:
+        """Phase 4b: run `auth_recon` on converged candidate entries, SHA-256 verify evidence, and persist SharedFacts."""
+        def _emit(msg: str) -> None:
+            if on_progress is not None:
+                try:
+                    on_progress(msg)
+                except Exception:
+                    pass
+
+        task_id = f"T-auth-recon-{self.run_id}"
+        dedup_key = f"auth_recon:{self.run_id}"
+        inserted = self.store.enqueue_task(TaskRecord(
+            id=task_id,
+            type=TaskType.recon,
+            dedup_key=dedup_key,
+            status=TaskStatus.pending,
+            attempts_left=2,
+        ))
+        if not inserted:
+            existing_task = self.store.get_task(task_id)
+            if existing_task.status != TaskStatus.pending:
+                self.store.update_task_status(task_id, TaskStatus.pending, attempts_left=2)
+
+        claimed = self._claim_next_task(self.store, (TaskType.recon,), role_override="auth_recon")
+        if claimed is None:
+            return False
+        task, db_no, logical_no, _ = claimed
+        role = "auth_recon"
+        model = self._model_for(role)
+        token = self.broker.issue_attempt_token(task.id, db_no, role, ttl_s=self.lease_ttl_s)
+        stop_hb, hb_thread = self._start_lease_heartbeat(task.id, db_no, token)
+        try:
+            _emit(
+                f"Phase 4/4 · 鉴权面与路由语义侦察 ({self._adapter_for(role).name} · "
+                f"{len(candidate_entries)} 个候选入口)"
+            )
+            symbols_by_id = {s.id: s for s in self.store.list_symbols()}
+            security_controls: list[dict[str, Any]] = []
+            for ctrl in q_filters(self.store):
+                if not ctrl.enabled:
+                    continue
+                sym = symbols_by_id.get(ctrl.symbol_id)
+                security_controls.append({
+                    "target_id": ctrl.id,
+                    "symbol_id": ctrl.symbol_id,
+                    "category": ctrl.protocol_or_category,
+                    "pattern": ctrl.path_or_pattern,
+                    "path": (sym.path or "") if sym else "",
+                    "start_line": sym.start_line if sym else None,
+                    "source": ctrl.source,
+                })
+            deps_payload = [
+                {
+                    "id": dep.id,
+                    "coordinate": dep.signature,
+                    "path": dep.path or "",
+                    "start_line": dep.start_line,
+                }
+                for dep in q_deps(self.store)
+            ]
+            conventions = self.store.list_conventions()
+            prompt = build_auth_recon_prompt(
+                goal,
+                candidate_entries,
+                security_controls,
+                deps_payload,
+                conventions=conventions,
+                yasa_enabled=self._yasa_enabled(),
+            )
+            req = AgentRequest(
+                role=role,
+                system=prompt.system,
+                user=prompt.user,
+                model=model,
+                timeout_s=self._timeout_for(role),
+                run_dir=self.run_dir,
+                attempt_token=token,
+                attempt_no=logical_no,
+                context={
+                    "run_id": self.run_id,
+                    "task_id": task.id,
+                    "goal_id": goal.id,
+                    "skill_id": goal_skill.id,
+                    "candidate_entry_count": len(candidate_entries),
+                },
+                on_status=on_stream,
+            )
+            resp = self._adapter_for(role).run(req)
+            auth_parsed = AuthSurfaceOutput.model_validate(resp.parsed.model_dump(mode="json"))
+            idem_key, existing = self.check_idempotent_commit(
+                self.store, task.id, db_no, auth_parsed.model_dump(mode="json"),
+            )
+            if existing is None:
+                attempt_ref = f"{task.id}#{db_no}"
+                in_scope = self._in_scope_paths(self.store)
+                verified_ev_map: dict[str, str] = {}
+                rejected_ev_keys: list[str] = []
+                for item in auth_parsed.evidence:
+                    vr = verify_evidence(
+                        self.src_root,
+                        self.store,
+                        self.run_id,
+                        EvidenceInput(**item.model_dump(mode="json")),
+                        in_scope_paths=in_scope,
+                        run_dir=self.run_dir,
+                    )
+                    if isinstance(vr, VerifiedEvidence):
+                        ev_id = f"ev:auth_recon:{_short_hash(task.id, str(db_no), item.key)}"
+                        self.store.insert_evidence(vr.to_evidence_record(
+                            ev_id,
+                            producer="auth_recon",
+                            attempt_ref=attempt_ref,
+                        ))
+                        verified_ev_map[item.key] = ev_id
+                    else:
+                        rejected_ev_keys.append(item.key)
+
+                fact_ids = persist_auth_surface_facts(
+                    self.store,
+                    goal_skill.id,
+                    routing_semantics=auth_parsed.routing_semantics,
+                    bypass_primitives=auth_parsed.bypass_primitives,
+                    entry_verdicts=auth_parsed.entry_verdicts,
+                    verified_ev_map=verified_ev_map,
+                    producer_attempt=attempt_ref,
+                )
+                self.events.record_attempt_verified(
+                    stage="recon",
+                    agent_role="auth_recon",
+                    task_id=task.id,
+                    attempt_no=logical_no,
+                    skill_id=goal_skill.id,
+                    detail={
+                        "detail": (
+                            f"auth_recon persisted {len(fact_ids)} shared fact(s) "
+                            f"({len(auth_parsed.entry_verdicts)} entry verdict(s), "
+                            f"{len(auth_parsed.bypass_primitives)} bypass primitive(s), "
+                            f"{len(verified_ev_map)} verified / {len(rejected_ev_keys)} rejected evidence)"
+                        ),
+                        "verified_evidence": len(verified_ev_map),
+                        "rejected_evidence_keys": rejected_ev_keys,
+                    },
+                )
+            self._finish_attempt(
+                self.store,
+                task.id,
+                db_no,
+                role,
+                model,
+                "succeeded",
+                idem_key=idem_key,
+                receipt=existing or f"auth_recon:{len(auth_parsed.entry_verdicts)}:{len(auth_parsed.bypass_primitives)}",
+                tokens_in=resp.tokens_in,
+                tokens_out=resp.tokens_out,
+                cost=resp.cost,
+            )
+            self.store.update_task_status(task.id, TaskStatus.succeeded)
+            return True
+        except Exception as exc:
+            self._finish_attempt(self.store, task.id, db_no, role, model, "failed", receipt=str(exc))
+            self.store.update_task_status(task.id, TaskStatus.failed)
+            raise
+        finally:
+            stop_hb.set()
+            hb_thread.join(timeout=1.0)
+            self.broker.revoke_attempt_token(token)
+
     def run_recon(
         self,
         *,
@@ -1204,6 +1592,7 @@ class BlackboardScheduler:
         retained_before = sum(
             1 for u in units_before_list if u.applicable and u.status != UnitStatus.not_applicable
         )
+        goal_ctx = self._resolve_active_goal_context()
 
         # ---- Phase 1: Agent identifies tech stack, conventions, active_refs, discovery_rules
         task_id = f"T-recon-{self.run_id}"
@@ -1269,15 +1658,8 @@ class BlackboardScheduler:
                         ))
                         ev_map[item.key] = ev_id
 
-                # Collect validated active references per skill
-                valid_refs_by_skill: dict[str, list[str]] = {}
-                for sid, rels in parsed.active_references.items():
-                    spec = self.skills.get(sid)
-                    if spec is None:
-                        continue
-                    valid = [r for r in rels if r in spec.references]
-                    if valid:
-                        valid_refs_by_skill[sid] = valid
+                # Collect validated active references per skill (with cross-skill goal-* normalization)
+                valid_refs_by_skill = self._normalize_active_references(parsed.active_references, goal_ctx)
 
                 existing_convs = {c.key: c for c in self.store.list_conventions()}
                 attached_skills: set[str] = set()
@@ -1316,7 +1698,7 @@ class BlackboardScheduler:
 
                 if parsed.extra_targets:
                     phase1_added_targets, phase1_rejected_targets = self._persist_extra_targets(
-                        parsed.extra_targets, source="recon",
+                        parsed.extra_targets, source="recon", goal_ctx=goal_ctx,
                     )
 
                 self.events.record_attempt_verified(
@@ -1376,8 +1758,10 @@ class BlackboardScheduler:
                 reindexed = True
 
         _emit(f"Phase 2/3 · 校验 {parsed.discovery_rules.total_rules()} 条发现规则...")
+        rule_skills = {**self.skills, **goal_ctx[2]} if goal_ctx is not None else self.skills
+        norm_p1_rules = self._normalize_goal_discovery_rules(parsed.discovery_rules, goal_ctx)
         clean_rules, rejected_reasons = validate_discovery_rules(
-            parsed.discovery_rules, self.store, self.skills, src_root=self.src_root,
+            norm_p1_rules, self.store, rule_skills, src_root=self.src_root,
         )
         merged_rules = merge_discovery_rules(existing_rules, clean_rules)
         rules_path: Path | None = None
@@ -1407,14 +1791,7 @@ class BlackboardScheduler:
 
         if reindexed or clean_rules.fallback_keywords or phase1_added_targets:
             _emit("Phase 2/3 · 增量预筛生成审计单元...")
-            generate_and_prefilter_units(
-                self.store,
-                self.run_id,
-                list(self.skills.values()),
-                closure_depth=self.config.prefilter.closure_depth,
-                src_root=self.src_root,
-                discovery_rules=merged_rules,
-            )
+            self._refresh_units_after_discovery(merged_rules, goal_ctx)
 
         # ---- Phase 3: Coverage anomaly report & optional `recon_audit` agent pass
         audit_executed = False
@@ -1438,6 +1815,7 @@ class BlackboardScheduler:
                         anomalies.report_text,
                         merged_rules,
                         rejected_reasons,
+                        goal_ctx=goal_ctx,
                         maven_mode=maven_mode,
                         decompiler_adapter=decompiler_adapter,
                         skip_dep_coords=p2_dep_report.failed_coords,
@@ -1450,6 +1828,43 @@ class BlackboardScheduler:
                 reindexed = reindexed or p3_reindexed
                 all_added_targets.extend(p3_added)
                 all_rejected_targets.extend(p3_rejected)
+
+        # ---- Phase 4: Goal-driven auth surface recon & bidirectional chain composition
+        goal_id: str | None = None
+        auth_recon_executed = False
+        goal_funnel_dict: dict[str, Any] = {}
+        if goal_ctx is not None:
+            goal, goal_skill, impact_specs = goal_ctx
+            goal_id = goal.id
+            _, candidate_entries = extract_goal_candidate_chains(
+                self.store,
+                self.run_id,
+                goal,
+                impact_specs,
+                closure_depth=self.config.prefilter.closure_depth,
+                src_root=self.src_root,
+            )
+            if candidate_entries and goal.entry_exposure != "any":
+                auth_recon_executed = self._run_auth_recon_phase(
+                    goal,
+                    goal_skill,
+                    candidate_entries,
+                    on_progress=on_progress,
+                    on_stream=on_stream,
+                )
+            _emit("Phase 4/4 · 合成目标链路审计单元与收敛漏斗...")
+            _, funnel_stats = compose_goal_chain_units(
+                self.store,
+                self.run_id,
+                goal,
+                goal_skill,
+                impact_specs,
+                closure_depth=self.config.prefilter.closure_depth,
+                src_root=self.src_root,
+                run_dir=self.run_dir,
+            )
+            self._invalidate_closure_graph()
+            goal_funnel_dict = funnel_stats.to_dict()
 
         all_mat_infos = [*p2_dep_report.materialized, *p3_dep_report.materialized]
         all_mat_coords = [f"{m.group_id}:{m.artifact_id}:{m.version}" for m in all_mat_infos]
@@ -1489,6 +1904,9 @@ class BlackboardScheduler:
             rejected_dependency_jars=all_rejected_deps,
             dependency_gaps=all_dep_gaps,
             rules_path=str(rules_path) if rules_path is not None else None,
+            goal_id=goal_id,
+            auth_recon_executed=auth_recon_executed,
+            goal_funnel=goal_funnel_dict,
         )
 
         # Decide recon_pending vs ready based on required conventions & budget
